@@ -7,14 +7,26 @@ import datetime
 import json
 import os
 from pathlib import Path
+import pwd
 import shutil
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from agm.models import AccountProfile, TokenMetadata, TokenStatus
 
-REAL_HOME = Path(os.path.expanduser("~")).resolve()
+
+def get_real_home() -> Path:
+    """Return the user's true home directory, unaffected by temporary HOME overrides."""
+    if "AGM_REAL_HOME" in os.environ and os.environ["AGM_REAL_HOME"]:
+        return Path(os.environ["AGM_REAL_HOME"]).resolve()
+    try:
+        return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    except Exception:
+        return Path(os.path.expanduser("~")).resolve()
+
+
+REAL_HOME = get_real_home()
 CONFIG_DIR = REAL_HOME / ".config" / "agy-accounts"
 PROFILES_DIR = CONFIG_DIR / "profiles"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -337,35 +349,25 @@ def get_default_authenticated_profile() -> str:
 def get_effective_profile(requested_name: Optional[str] = None):
     """
     Resolve the target profile to use for execution.
-    If the requested profile is missing, doesn't exist, or has no login credentials,
-    seamlessly fall back / redirect to the default authenticated profile without asking for login.
+    - If no profile is requested (None or empty), uses the active profile (or 'default').
+    - If a specific profile is requested, it MUST run under that profile so credentials
+      and sessions are never cross-pollinated or silently redirected.
+    - If the profile does not exist, returns (None, False, error_message).
 
-    Returns: (target_profile_name, was_redirected, redirect_reason)
+    Returns: (target_profile_name, was_redirected, error_or_reason)
     """
     import_existing_account_if_needed()
     cfg = load_config()
-    default_prof = get_default_authenticated_profile()
 
-    if not requested_name or requested_name in ("", "default"):
-        return (default_prof, False, None)
+    if not requested_name:
+        active = cfg.get("active_profile", "default")
+        return (active, False, None)
 
-    # Specific profile requested
     if requested_name not in cfg.get("profiles", {}):
         return (
-            default_prof,
-            True,
+            None,
+            False,
             f"Profile '{requested_name}' does not exist.",
-        )
-
-    prof_dir = get_profile_dir(requested_name)
-    tok_file = prof_dir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
-    meta = inspect_token_file(tok_file)
-
-    if not tok_file.exists() or meta.status == TokenStatus.MISSING:
-        return (
-            default_prof,
-            True,
-            f"Profile '{requested_name}' has no saved login credentials.",
         )
 
     return (requested_name, False, None)
@@ -505,15 +507,7 @@ def switch_profile(name: str) -> bool:
         shutil.copy2(src_settings, DEFAULT_SETTINGS_FILE)
 
     # Invalidate GNOME Keyring token so it does not override the switched profile
-    try:
-        subprocess.run(
-            ["secret-tool", "clear", "service", "gemini", "username", "antigravity"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-    except Exception:
-        pass
+    clear_system_keyring()
 
     cfg["active_profile"] = name
     cfg["profiles"][name]["last_used"] = datetime.datetime.now().isoformat()
@@ -536,8 +530,84 @@ def delete_profile(name: str) -> bool:
         remaining = list(cfg.get("profiles", {}).keys())
         cfg["active_profile"] = remaining[0] if remaining else "default"
 
+    clear_system_keyring()
     save_config(cfg)
     return True
+
+
+def get_real_dbus_address() -> Optional[str]:
+    """Get the true desktop D-Bus session bus address."""
+    orig = os.environ.get("AGM_ORIG_DBUS_SESSION_BUS_ADDRESS")
+    if orig and orig != "unix:path=/dev/null":
+        return orig
+    cur = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+    if cur and cur != "unix:path=/dev/null":
+        return cur
+    try:
+        uid = os.getuid()
+        bus_path = Path(f"/run/user/{uid}/bus")
+        if bus_path.exists():
+            return f"unix:path={bus_path}"
+    except Exception:
+        pass
+    return None
+
+
+def clear_system_keyring():
+    """Clear Antigravity credentials from desktop GNOME Keyring to prevent cross-account leaks."""
+    real_dbus = get_real_dbus_address()
+    env = os.environ.copy()
+    if real_dbus:
+        env["DBUS_SESSION_BUS_ADDRESS"] = real_dbus
+    try:
+        subprocess.run(
+            ["secret-tool", "clear", "service", "gemini", "username", "antigravity"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def check_duplicate_account(profile_name: str) -> Optional[Tuple[str, str]]:
+    """
+    Check if the token in profile_name has an email that matches an already-configured profile.
+    Returns (email, other_profile_name) if duplicate found, or None if unique.
+    """
+    cfg = load_config()
+    profile_dir = get_profile_dir(profile_name)
+    token_file = profile_dir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    meta = inspect_token_file(token_file)
+
+    if meta.status == TokenStatus.MISSING or meta.email in ("None", "Unknown", "Error"):
+        return None
+
+    email_lower = meta.email.strip().lower()
+    for name, pdata in cfg.get("profiles", {}).items():
+        if name == profile_name:
+            continue
+        p_tok = get_profile_dir(name) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        p_meta = inspect_token_file(p_tok)
+        other_email = (p_meta.email or pdata.get("email", "")).strip().lower()
+        if other_email and other_email not in ("none", "unknown", "error") and other_email == email_lower:
+            return (meta.email, name)
+    return None
+
+
+def clear_profile_token(profile_name: str) -> bool:
+    """Remove the token file from a profile to wipe invalid or duplicate credentials."""
+    profile_dir = get_profile_dir(profile_name)
+    token_file = profile_dir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    if token_file.exists():
+        try:
+            token_file.unlink()
+            update_profile_info(profile_name)
+            return True
+        except OSError:
+            pass
+    return False
 
 
 def get_profile_env(name: str) -> Dict[str, str]:
@@ -547,10 +617,12 @@ def get_profile_env(name: str) -> Dict[str, str]:
     env = os.environ.copy()
     env["HOME"] = str(profile_dir)
     env["AGM_PROFILE"] = name
+    env["AGM_REAL_HOME"] = str(REAL_HOME)
 
-    # Preserve real DBUS address for the browser launcher if needed
-    if "DBUS_SESSION_BUS_ADDRESS" in env:
-        env["AGM_ORIG_DBUS_SESSION_BUS_ADDRESS"] = env["DBUS_SESSION_BUS_ADDRESS"]
+    # Preserve real DBUS address for the browser launcher and secret-tool if needed
+    real_dbus = get_real_dbus_address()
+    if real_dbus:
+        env["AGM_ORIG_DBUS_SESSION_BUS_ADDRESS"] = real_dbus
 
     # Isolate from global desktop GNOME Keyring / Secret Service so that
     # keyringAuth does not load or overwrite the default Google account token.
@@ -561,7 +633,7 @@ def get_profile_env(name: str) -> Dict[str, str]:
 def setup_oauth_interceptor() -> Path:
     """
     Create an xdg-open wrapper that forces Google OAuth account selection
-    and opens in Incognito mode so Google does not auto-login to an existing account.
+    and uses the user's default browser or an isolated window to prevent auto-login collisions.
     """
     bin_dir = CONFIG_DIR / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
@@ -574,6 +646,8 @@ URL="$1"
 # Restore desktop D-Bus address for browser launch if preserved
 if [ -n "$AGM_ORIG_DBUS_SESSION_BUS_ADDRESS" ]; then
     export DBUS_SESSION_BUS_ADDRESS="$AGM_ORIG_DBUS_SESSION_BUS_ADDRESS"
+elif [ -S "/run/user/$(id -u)/bus" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
 fi
 
 if [[ "$URL" == *"accounts.google.com"* ]]; then
@@ -591,30 +665,53 @@ if [[ "$URL" == *"accounts.google.com"* ]]; then
     echo "================================================================================" >&2
     echo "  ANTIGRAVITY GOOGLE OAUTH SIGN-IN" >&2
     echo "================================================================================" >&2
-    echo "  Opening Incognito / Account Selection window..." >&2
+    echo "  Opening browser for Google Authentication with account chooser protection." >&2
     echo "" >&2
     echo "  Direct OAuth URL:" >&2
     echo "  $URL" >&2
     echo "" >&2
-    echo "  IMPORTANT:" >&2
-    echo "  Sign in with your OTHER / SECOND Google account (not your default account)!" >&2
-    echo "  If the browser didn't open or opened the wrong account, copy and paste" >&2
-    echo "  the link above into an Incognito/Private window or another browser." >&2
+    echo "  IMPORTANT INSTRUCTIONS:" >&2
+    echo "  1. On the Google sign-in screen, choose or sign into your OTHER / NEW account." >&2
+    echo "  2. Do NOT click an account that is already used by another Antigravity profile." >&2
+    echo "  3. If your browser automatically selects the wrong account, copy and paste" >&2
+    echo "     the URL above into an Incognito/Private window or another browser profile." >&2
     echo "================================================================================" >&2
     echo "" >&2
 
-    # 3. Open in Incognito/Private mode
-    if command -v google-chrome &>/dev/null; then
-        google-chrome --incognito "$URL" >/dev/null 2>&1 &
+    # 3. Detect default browser and launch
+    DEFAULT_DESKTOP=$(xdg-settings get default-web-browser 2>/dev/null || true)
+
+    if [ -n "$BROWSER" ] && command -v "$BROWSER" &>/dev/null; then
+        "$BROWSER" "$URL" >/dev/null 2>&1 &
+        exit 0
+    fi
+
+    if [[ "$DEFAULT_DESKTOP" == *"brave"* ]] && command -v brave-browser &>/dev/null; then
+        brave-browser "$URL" >/dev/null 2>&1 &
+        exit 0
+    elif [[ "$DEFAULT_DESKTOP" == *"chrome"* ]] && command -v google-chrome &>/dev/null; then
+        google-chrome "$URL" >/dev/null 2>&1 &
+        exit 0
+    elif [[ "$DEFAULT_DESKTOP" == *"chrome"* ]] && command -v google-chrome-stable &>/dev/null; then
+        google-chrome-stable "$URL" >/dev/null 2>&1 &
+        exit 0
+    elif [[ "$DEFAULT_DESKTOP" == *"firefox"* ]] && command -v firefox &>/dev/null; then
+        firefox "$URL" >/dev/null 2>&1 &
+        exit 0
+    fi
+
+    # Fallback to available browsers
+    if command -v brave-browser &>/dev/null; then
+        brave-browser "$URL" >/dev/null 2>&1 &
+        exit 0
+    elif command -v google-chrome &>/dev/null; then
+        google-chrome "$URL" >/dev/null 2>&1 &
         exit 0
     elif command -v google-chrome-stable &>/dev/null; then
-        google-chrome-stable --incognito "$URL" >/dev/null 2>&1 &
-        exit 0
-    elif command -v brave-browser &>/dev/null; then
-        brave-browser --incognito "$URL" >/dev/null 2>&1 &
+        google-chrome-stable "$URL" >/dev/null 2>&1 &
         exit 0
     elif command -v firefox &>/dev/null; then
-        firefox --private-window "$URL" >/dev/null 2>&1 &
+        firefox "$URL" >/dev/null 2>&1 &
         exit 0
     fi
 fi

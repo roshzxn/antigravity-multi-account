@@ -183,6 +183,7 @@ If you are **already signed in** to your secondary Google account in your regula
 | :--- | :--- | :--- |
 | `agm list` | `agm ls` | Render a rich Unicode table of all accounts, emails, active markers, and status |
 | `agm add <name>` | — | Provision a new profile and launch isolated Google OAuth browser login |
+| `agm auth <name>` | `agm login` | Authenticate or re-login an existing profile with account chooser protection |
 | `agm run [name] [args...]` | — | Run `agy` in profile environment (defaults to active account if name omitted) |
 | `agm switch <name>` | `agm use` | Set the reboot-safe active default account for bare `agy` commands |
 | `agm copy <src> <dst>` | `agm cp` | Copy authentication credentials directly from one profile to another |

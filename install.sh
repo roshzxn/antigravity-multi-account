@@ -63,15 +63,7 @@ agy() {
         shift 2
         agm run "$profile" "$@"
     else
-        local active="default"
-        if [[ -f "$HOME/.config/agy-accounts/active" ]]; then
-            active="$(< "$HOME/.config/agy-accounts/active")"
-        fi
-        if [[ -n "$active" && "$active" != "default" ]]; then
-            agm run "$active" "$@"
-        else
-            agm run default "$@"
-        fi
+        agm run "$@"
     fi
 }'
 

@@ -123,30 +123,57 @@ class TestCore(unittest.TestCase):
         active = core.ACTIVE_PROFILE_FILE.read_text().strip()
         self.assertEqual(active, "work")
 
-    def test_get_effective_profile_fallback(self):
+    def test_get_effective_profile_resolution(self):
         # Create default profile with valid token
         default_dir = core.create_profile("default")
         def_tok = default_dir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
         with open(def_tok, "w") as f:
             json.dump({"token": {"refresh_token": "ref"}, "id_token_email": "default@company.com"}, f)
 
-        # 1. Unauthenticated profile redirects to default
+        # 1. Unauthenticated existing profile must NOT redirect to default (so it can authenticate independently)
         core.create_profile("unauth_profile")
-        target, redirected, reason = core.get_effective_profile("unauth_profile")
-        self.assertEqual(target, "default")
-        self.assertTrue(redirected)
-        self.assertIn("no saved login", reason)
+        target, redirected, err = core.get_effective_profile("unauth_profile")
+        self.assertEqual(target, "unauth_profile")
+        self.assertFalse(redirected)
+        self.assertIsNone(err)
 
-        # 2. Non-existent profile redirects to default
-        target, redirected, reason = core.get_effective_profile("ghost_profile")
-        self.assertEqual(target, "default")
-        self.assertTrue(redirected)
-        self.assertIn("does not exist", reason)
+        # 2. Non-existent profile returns None with clear error message
+        target, redirected, err = core.get_effective_profile("ghost_profile")
+        self.assertIsNone(target)
+        self.assertFalse(redirected)
+        self.assertIn("does not exist", err)
 
-        # 3. None or empty requests default
-        target, redirected, reason = core.get_effective_profile(None)
+        # 3. None or empty requests active/default
+        target, redirected, err = core.get_effective_profile(None)
         self.assertEqual(target, "default")
         self.assertFalse(redirected)
+
+    def test_duplicate_account_detection_and_clear(self):
+        # Setup profile 1
+        p1_dir = core.create_profile("prof_primary")
+        p1_tok = p1_dir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        with open(p1_tok, "w") as f:
+            json.dump({"token": {"refresh_token": "ref1"}, "id_token_email": "same@google.com"}, f)
+        core.update_profile_info("prof_primary")
+
+        # Setup profile 2 with duplicate email
+        p2_dir = core.create_profile("prof_secondary")
+        p2_tok = p2_dir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        with open(p2_tok, "w") as f:
+            json.dump({"token": {"refresh_token": "ref2"}, "id_token_email": "SAME@google.com"}, f)
+        core.update_profile_info("prof_secondary")
+
+        # Duplicate check must detect collision
+        dup = core.check_duplicate_account("prof_secondary")
+        self.assertIsNotNone(dup)
+        self.assertEqual(dup[0].lower(), "same@google.com")
+        self.assertEqual(dup[1], "prof_primary")
+
+        # Clear token must wipe the duplicate
+        cleared = core.clear_profile_token("prof_secondary")
+        self.assertTrue(cleared)
+        self.assertFalse(p2_tok.exists())
+        self.assertIsNone(core.check_duplicate_account("prof_secondary"))
 
     def test_copy_profile_credentials(self):
         src_dir = core.create_profile("src_prof")

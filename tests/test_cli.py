@@ -64,29 +64,39 @@ class TestCLI(unittest.TestCase):
     def test_cli_whoami_short(self):
         core.create_profile("tester")
         core.switch_profile("tester")
-        args = cli.argparse.Namespace(short=True)
-        with patch("sys.stdout", new=io.StringIO()) as fake_out:
-            cli.cmd_whoami(args)
-            self.assertEqual(fake_out.getvalue().strip(), "tester")
+        args = cli.argparse.Namespace(short=True, global_only=True)
+        with patch.dict(cli.os.environ, {}, clear=False):
+            cli.os.environ.pop("AGM_PROFILE", None)
+            with patch("sys.stdout", new=io.StringIO()) as fake_out:
+                cli.cmd_whoami(args)
+                self.assertEqual(fake_out.getvalue().strip(), "tester")
 
-    def test_cli_run_redirects_to_default(self):
-        # Create default profile with valid token
-        default_dir = core.create_profile("default")
-        def_tok = default_dir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
-        import json
-        with open(def_tok, "w") as f:
-            json.dump({"token": {"refresh_token": "ref"}, "id_token_email": "default@test.com"}, f)
-
-        # Call cmd_run with an unauthenticated profile
+    def test_cli_run_executes_target_profile(self):
+        # Create unauthenticated profile
         core.create_profile("empty_profile")
         args = cli.argparse.Namespace(profile="empty_profile")
         with patch("agm.core.run_profile_command", return_value=0) as mock_run:
-            with patch("sys.stderr", new=io.StringIO()) as fake_err:
-                with self.assertRaises(SystemExit) as cm:
-                    cli.cmd_run(args, ["-p", "hello"])
-                self.assertEqual(cm.exception.code, 0)
-                mock_run.assert_called_once_with("default", ["agy", "-p", "hello"], stream_output=True, use_interceptor=True)
-                self.assertIn("Redirecting to default account 'default'", fake_err.getvalue())
+            with self.assertRaises(SystemExit) as cm:
+                cli.cmd_run(args, ["-p", "hello"])
+            self.assertEqual(cm.exception.code, 0)
+            mock_run.assert_called_once_with("empty_profile", ["agy", "-p", "hello"], stream_output=True, use_interceptor=True)
+
+    def test_cli_run_nonexistent_profile_errors(self):
+        args = cli.argparse.Namespace(profile="ghost_profile")
+        with patch("sys.stderr", new=io.StringIO()) as fake_err:
+            with self.assertRaises(SystemExit) as cm:
+                cli.cmd_run(args, ["-p", "hello"])
+            self.assertEqual(cm.exception.code, 1)
+            self.assertIn("Error: Profile 'ghost_profile' does not exist", fake_err.getvalue())
+
+    def test_cli_auth(self):
+        core.create_profile("prof_auth")
+        args = cli.argparse.Namespace(profile="prof_auth")
+        with patch("builtins.input", return_value=""):
+            with patch("agm.core.run_profile_command", return_value=0) as mock_run:
+                with patch("sys.stdout", new=io.StringIO()):
+                    cli.cmd_auth(args)
+                mock_run.assert_called_once_with("prof_auth", ["agy"], stream_output=True, use_interceptor=True)
 
     def test_cli_copy(self):
         core.create_profile("prof_a")

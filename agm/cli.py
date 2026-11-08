@@ -146,23 +146,75 @@ def cmd_add(args: argparse.Namespace):
     meta = core.inspect_token_file(token_file)
 
     if meta.status != TokenStatus.MISSING and meta.email != "None":
-        # Check if the user accidentally signed in with an already configured account
-        other_profiles = [p for p in core.list_profiles() if p["name"] != name and p["email"] not in ("None", "Unknown", "Error")]
-        matching_profile = next((p for p in other_profiles if p["email"].lower() == meta.email.lower()), None)
-
-        if matching_profile:
-            print(colorize(f"\n⚠ Warning: Authenticated as '{meta.email}', which is ALREADY used by profile '{matching_profile['name']}'!", YELLOW + BOLD))
-            print("Your browser automatically signed into your existing Google account instead of your other account.")
-            print("\nTo fix this and authenticate your other Google account:")
-            print(f"  1. Delete this profile:  {CYAN}agm rm {name}{RESET}")
-            print(f"  2. Re-add and paste the OAuth URL into an Incognito window: {CYAN}agm add {name}{RESET}")
-            print(f"  3. Make sure to click 'Use another account' on Google's sign-in screen.\n")
+        dup_info = core.check_duplicate_account(name)
+        if dup_info:
+            dup_email, other_profile = dup_info
+            core.clear_profile_token(name)
+            print(colorize(f"\n❌ Duplicate Account Blocked: Authenticated as '{dup_email}'", RED + BOLD))
+            print(f"This Google account is ALREADY used by profile '{colorize(other_profile, CYAN + BOLD)}'!")
+            print("Your browser automatically selected your existing Google account instead of your other account.")
+            print("The duplicate token was removed to prevent multi-account session collision.")
+            print(f"\nTo retry with your secondary Google account:")
+            print(f"  1. Run: {CYAN}agm auth {name}{RESET}")
+            print("  2. In the browser Account Chooser, click 'Use another account' or select your OTHER account.\n")
         else:
             print(colorize(f"\n✔ Successfully authenticated as: {meta.email}", GREEN + BOLD))
             print(f"✔ Ready for simultaneous use! Launch anytime via: {colorize('agy @' + name, CYAN + BOLD)}\n")
     else:
-        print(colorize(f"\nAuthentication incomplete. Run `agm run {name}` to complete login.", YELLOW + BOLD))
+        print(colorize(f"\nAuthentication incomplete. Run `agm auth {name}` to complete login.", YELLOW + BOLD))
 
+
+def cmd_auth(args: argparse.Namespace):
+    """Authenticate or re-authenticate an existing profile."""
+    core.import_existing_account_if_needed()
+    name = args.profile
+    cfg = core.load_config()
+
+    if name not in cfg.get("profiles", {}):
+        print(colorize(f"Error: Profile '{name}' does not exist.", RED + BOLD))
+        print(f"Create it first with: `agm add {name}`")
+        sys.exit(1)
+
+    profile_dir = core.get_profile_dir(name)
+    token_file = profile_dir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+
+    print_banner()
+    print(f"{BOLD}Authenticating Profile: {colorize(name, CYAN + BOLD)}{RESET}")
+    print("  Antigravity will launch Google sign-in with account chooser protection:")
+    print(f"  ● Please sign into or choose your {BOLD}Google account for this profile{RESET}.")
+    print(f"  ● Once signed in via browser, exit Antigravity ({CYAN}/exit{RESET} or {CYAN}Ctrl+C{RESET}) to finish.")
+    print(f"\nPress {colorize('Enter', BOLD)} to begin sign-in...")
+
+    try:
+        input()
+    except (KeyboardInterrupt, EOFError):
+        print("\nAborted.")
+        return
+
+    try:
+        core.run_profile_command(name, ["agy"], stream_output=True, use_interceptor=True)
+    except KeyboardInterrupt:
+        print("\n\n" + colorize("Returned from Antigravity session.", DIM))
+
+    core.update_profile_info(name)
+    meta = core.inspect_token_file(token_file)
+
+    if meta.status != TokenStatus.MISSING and meta.email != "None":
+        dup_info = core.check_duplicate_account(name)
+        if dup_info:
+            dup_email, other_profile = dup_info
+            core.clear_profile_token(name)
+            print(colorize(f"\n❌ Duplicate Account Blocked: Authenticated as '{dup_email}'", RED + BOLD))
+            print(f"This Google account is ALREADY used by profile '{colorize(other_profile, CYAN + BOLD)}'!")
+            print("Your browser automatically selected your existing Google account instead of your other account.")
+            print("The duplicate token was removed to prevent multi-account session collision.")
+            print(f"\nTo retry, run: {CYAN}agm auth {name}{RESET}")
+            sys.exit(1)
+        else:
+            print(colorize(f"\n✔ Successfully authenticated as: {meta.email}", GREEN + BOLD))
+            print(f"✔ Ready for use! Launch anytime via: {colorize('agy @' + name, CYAN + BOLD)}\n")
+    else:
+        print(colorize(f"\nAuthentication incomplete. Run `agm auth {name}` to complete login.", YELLOW + BOLD))
 
 
 def cmd_run(args: argparse.Namespace, extra_args: List[str]):
@@ -179,24 +231,35 @@ def cmd_run(args: argparse.Namespace, extra_args: List[str]):
     if extra_args and extra_args[0] == "agy":
         extra_args = extra_args[1:]
 
-    target_profile, redirected, reason = core.get_effective_profile(requested_profile)
+    target_profile, _, err_msg = core.get_effective_profile(requested_profile)
 
-    if redirected:
-        target_dir = core.get_profile_dir(target_profile)
-        target_meta = core.inspect_token_file(
-            target_dir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
-        )
-        email_str = f" ({target_meta.email})" if target_meta.email not in ("None", "Unknown") else ""
+    if err_msg:
+        print(colorize(f"Error: {err_msg}", RED + BOLD), file=sys.stderr)
+        cfg = core.load_config()
+        available = ", ".join(cfg.get("profiles", {}).keys())
+        print(f"Available profiles: {available}", file=sys.stderr)
+        print(f"Create it with: `agm add {requested_profile}`", file=sys.stderr)
+        sys.exit(1)
+
+    cmd = ["agy"] + extra_args
+    ret = core.run_profile_command(target_profile, cmd, stream_output=True, use_interceptor=True)
+
+    # After session exits, check if a login occurred and if it was a duplicate
+    dup_info = core.check_duplicate_account(target_profile)
+    if dup_info:
+        dup_email, other_profile = dup_info
+        core.clear_profile_token(target_profile)
         print(
             colorize(
-                f"ℹ {reason} Redirecting to default account '{target_profile}'{email_str} without asking for login.",
+                f"\n⚠ Duplicate Account Detected: Authenticated as '{dup_email}', which is ALREADY used by profile '{other_profile}'!\n"
+                f"The duplicate token was removed to prevent account collision.\n"
+                f"Run `agm auth {target_profile}` to sign in with your other account.\n",
                 YELLOW + BOLD,
             ),
             file=sys.stderr,
         )
 
-    cmd = ["agy"] + extra_args
-    sys.exit(core.run_profile_command(target_profile, cmd, stream_output=True, use_interceptor=True))
+    sys.exit(ret)
 
 
 def cmd_copy(args: argparse.Namespace):
@@ -235,7 +298,10 @@ def cmd_whoami(args: argparse.Namespace):
     env_name = os.environ.get("AGM_PROFILE")
 
     if getattr(args, "short", False):
-        print(env_name or active_name)
+        if getattr(args, "global_only", False) or not env_name:
+            print(active_name)
+        else:
+            print(env_name)
         return
 
     print_banner()
@@ -370,9 +436,15 @@ def main():
     sub_switch.add_argument("profile", help="Profile to set as default")
     sub_switch.set_defaults(func=cmd_switch)
 
+    # auth / login
+    sub_auth = subparsers.add_parser("auth", aliases=["login"], help="Authenticate or log into a profile")
+    sub_auth.add_argument("profile", help="Profile to authenticate")
+    sub_auth.set_defaults(func=cmd_auth)
+
     # whoami
     sub_whoami = subparsers.add_parser("whoami", help="Display current active account")
     sub_whoami.add_argument("-s", "--short", action="store_true", help="Print only active profile name")
+    sub_whoami.add_argument("-g", "--global", dest="global_only", action="store_true", help="Print global active profile name even inside session")
     sub_whoami.set_defaults(func=cmd_whoami)
 
     # doctor

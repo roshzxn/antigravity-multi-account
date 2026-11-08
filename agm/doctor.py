@@ -121,9 +121,18 @@ def run_doctor_checks(core_module) -> List[HealthCheckItem]:
     profiles = core_module.list_profiles()
     valid_count = 0
     total_profiles = len(profiles)
+    seen_emails = {}
+    duplicate_profiles = []
+
     for p in profiles:
         if "Active" in p["status"]:
             valid_count += 1
+        em = (p.get("email") or "").strip().lower()
+        if em and em not in ("none", "unknown", "error"):
+            if em in seen_emails:
+                duplicate_profiles.append((seen_emails[em], p["name"], em))
+            else:
+                seen_emails[em] = p["name"]
 
     checks.append(
         HealthCheckItem(
@@ -133,6 +142,28 @@ def run_doctor_checks(core_module) -> List[HealthCheckItem]:
             details=f"{valid_count} active accounts ready for simultaneous execution",
         )
     )
+
+    # 9. Duplicate Account Collision Check
+    has_dup = len(duplicate_profiles) > 0
+    if has_dup:
+        dup_desc = ", ".join(f"'{p1}' & '{p2}' ({em})" for p1, p2, em in duplicate_profiles)
+        checks.append(
+            HealthCheckItem(
+                name="Duplicate Account Collision",
+                passed=False,
+                status="Collision",
+                details=f"Profiles share same account: {dup_desc}. Run `agm auth <profile>` to re-login.",
+            )
+        )
+    else:
+        checks.append(
+            HealthCheckItem(
+                name="Multi-Account Identity Isolation",
+                passed=True,
+                status="Isolated",
+                details="All configured profiles use distinct Google accounts (zero collision)",
+            )
+        )
 
     return checks
 
