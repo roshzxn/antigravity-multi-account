@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "antigravity-manager"
-version = "1.0.0"
+version = "1.1.0"
 description = "Antigravity Multi-Account Manager - Run multiple Google accounts simultaneously with zero collisions."
 readme = "README.md"
 requires-python = ">=3.8"

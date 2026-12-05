@@ -3,9 +3,11 @@ Command Line Interface for Antigravity Multi-Account Manager (agm).
 """
 
 import argparse
+import datetime
 import os
+from pathlib import Path
 import sys
-from typing import List
+from typing import List, Optional
 
 from agm import core
 from agm.doctor import print_doctor_report, run_doctor_checks
@@ -20,14 +22,23 @@ from agm.ui import (
     YELLOW,
     badge,
     colorize,
+    format_bytes,
+    is_color_enabled,
     print_banner,
     print_step,
     render_table,
+    setup_readline_completion,
 )
 
 
-def cmd_list(args: argparse.Namespace):
+def cmd_list(args: Optional[argparse.Namespace] = None):
     """List all configured Google accounts and profiles."""
+    if args and getattr(args, "names_only", False):
+        cfg = core.load_config()
+        for name in cfg.get("profiles", {}).keys():
+            print(name)
+        return
+
     profiles = core.list_profiles()
 
     if not profiles:
@@ -231,6 +242,11 @@ def cmd_run(args: argparse.Namespace, extra_args: List[str]):
     if extra_args and extra_args[0] == "agy":
         extra_args = extra_args[1:]
 
+    if not requested_profile:
+        linked = core.resolve_directory_profile(Path.cwd())
+        if linked:
+            print(colorize(f"ℹ Auto-detected directory link for '{Path.cwd().name}': running as @{linked}", CYAN))
+
     target_profile, _, err_msg = core.get_effective_profile(requested_profile)
 
     if err_msg:
@@ -277,9 +293,49 @@ def cmd_copy(args: argparse.Namespace):
 
 
 def cmd_switch(args: argparse.Namespace):
-    """Switch the system-wide active account."""
+    """Switch the system-wide active account, with interactive selection if name is omitted."""
     core.import_existing_account_if_needed()
-    name = args.profile
+    name = getattr(args, "profile", None)
+
+    if not name:
+        cfg = core.load_config()
+        profiles = cfg.get("profiles", {})
+        if not profiles:
+            print(colorize("No Antigravity accounts configured yet.", YELLOW))
+            print("Run `agm add <profile_name>` to add your first account.")
+            sys.exit(1)
+
+        active = cfg.get("active_profile", "default")
+        profile_names = list(profiles.keys())
+        setup_readline_completion(profile_names)
+        print(colorize("\nSelect an Antigravity account to switch to:\n", CYAN + BOLD))
+        for idx, p_name in enumerate(profile_names, 1):
+            email = profiles[p_name].get("email", "Unknown")
+            is_active = (p_name == active)
+            mark = colorize(" [ACTIVE]", GREEN + BOLD) if is_active else ""
+            print(f"  {colorize(f'[{idx}]', BOLD)} {colorize(p_name, CYAN)} ({email}){mark}")
+        print()
+        try:
+            choice = input(f"Enter profile number (1-{len(profile_names)}) or name [Tab to complete]: ").strip()
+            if not choice:
+                print("Selection cancelled.")
+                return
+            if choice.isdigit():
+                num = int(choice)
+                if 1 <= num <= len(profile_names):
+                    name = profile_names[num - 1]
+                else:
+                    print(colorize(f"Invalid selection: {choice}", RED + BOLD))
+                    sys.exit(1)
+            elif choice in profiles:
+                name = choice
+            else:
+                print(colorize(f"Unknown profile: '{choice}'", RED + BOLD))
+                sys.exit(1)
+        except (KeyboardInterrupt, EOFError):
+            print("\nCancelled.")
+            return
+
     if core.switch_profile(name):
         cfg = core.load_config()
         email = cfg.get("profiles", {}).get(name, {}).get("email", "Unknown")
@@ -398,6 +454,308 @@ def cmd_pool(args: argparse.Namespace, extra_args: List[str]):
         sys.exit(1)
 
 
+def cmd_sync(args: argparse.Namespace):
+    """Synchronize configuration assets (settings, skills, mcp) across profiles."""
+    core.import_existing_account_if_needed()
+    cfg = core.load_config()
+    profiles = cfg.get("profiles", {})
+    if not profiles:
+        print(colorize("No profiles configured.", YELLOW))
+        sys.exit(1)
+
+    src = args.src or cfg.get("active_profile", "default")
+    if src not in profiles:
+        print(colorize(f"Error: Source profile '{src}' does not exist.", RED + BOLD))
+        sys.exit(1)
+
+    targets = []
+    if getattr(args, "all_profiles", False):
+        targets = [p for p in profiles.keys() if p != src]
+        if not targets:
+            print(colorize(f"No other profiles found to sync from '{src}'.", YELLOW))
+            return
+    else:
+        dst = getattr(args, "dst", None)
+        if not dst:
+            print(colorize("Error: Destination profile or --all required.", RED + BOLD))
+            print(f"Usage: `agm sync {src} <target>` or `agm sync --all`")
+            sys.exit(1)
+        targets = [dst]
+
+    dry_run = getattr(args, "dry_run", False)
+    prefix = "[DRY-RUN] " if dry_run else ""
+
+    print(colorize(f"\n{prefix}Synchronizing configurations from source profile '{src}':", CYAN + BOLD))
+    for target in targets:
+        success, items, msg = core.sync_profile_assets(src, target, dry_run=dry_run)
+        if success:
+            if items:
+                items_str = ", ".join(items)
+                print(colorize(f"  ✔ {target}: Synced {items_str}", GREEN))
+            else:
+                print(colorize(f"  ● {target}: {msg}", DIM))
+        else:
+            print(colorize(f"  ✖ {target}: {msg}", RED))
+    print()
+
+
+def cmd_rename(args: argparse.Namespace):
+    """Rename an existing profile."""
+    core.import_existing_account_if_needed()
+    old_name = args.old_name
+    new_name = args.new_name
+    success, msg = core.rename_profile(old_name, new_name)
+    if success:
+        print(colorize(f"✔ {msg}", GREEN + BOLD))
+    else:
+        print(colorize(f"Error: {msg}", RED + BOLD))
+        sys.exit(1)
+
+
+def cmd_clean(args: argparse.Namespace):
+    """Clean old logs, crash dumps, and caches across profiles."""
+    core.import_existing_account_if_needed()
+    max_days = getattr(args, "days", 7)
+    target = getattr(args, "profile", None)
+
+    if getattr(args, "all_profiles", False) or not target:
+        res = core.clean_all_profiles_cache(max_age_days=max_days)
+        total_files = res["total_files_removed"]
+        bytes_freed = res["total_bytes_freed"]
+        formatted_bytes = format_bytes(bytes_freed)
+        print(colorize(f"\n✔ Cleaned {total_files} stale logs and cache files across all profiles ({formatted_bytes} freed).\n", GREEN + BOLD))
+    else:
+        cfg = core.load_config()
+        if target not in cfg.get("profiles", {}):
+            print(colorize(f"Error: Profile '{target}' does not exist.", RED + BOLD))
+            sys.exit(1)
+        res = core.clean_profile_cache(target, max_age_days=max_days)
+        files = res["files_removed"]
+        freed = format_bytes(res["bytes_freed"])
+        print(colorize(f"\n✔ Cleaned {files} stale logs and cache files in profile '{target}' ({freed} freed).\n", GREEN + BOLD))
+
+
+def cmd_prompt(args: argparse.Namespace):
+    """Fast status indicator for shell prompts (PS1, Starship, etc.)."""
+    profile = core.get_active_profile_fast()
+    if getattr(args, "plain", False) or not is_color_enabled():
+        print(f"(agy:{profile})")
+    else:
+        print(f"({colorize('agy:' + profile, CYAN + BOLD)})")
+
+
+def cmd_completion(args: argparse.Namespace):
+    """Generate or install shell autocompletion script."""
+    if getattr(args, "install", False):
+        success, msg = core.install_shell_completions(getattr(args, "shell", None))
+        if success:
+            print(colorize(f"✔ {msg}", GREEN + BOLD))
+            print(colorize("⚡ Reload your shell with 'source ~/.bashrc' or restart your terminal.", YELLOW))
+        else:
+            print(colorize(f"✖ Error: {msg}", RED + BOLD))
+            sys.exit(1)
+        return
+
+    shell = getattr(args, "shell", "bash")
+    if not shell:
+        shell = "bash"
+    shell = shell.lower()
+    if shell == "bash":
+        print(core.get_bash_completion_script())
+    elif shell == "zsh":
+        print(core.get_zsh_completion_script())
+    elif shell == "fish":
+        print(core.get_fish_completion_script())
+    else:
+        print(f"Unsupported shell: {shell}. Supported: bash, zsh, fish", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_link(args: argparse.Namespace):
+    """Link a directory to an account profile."""
+    core.import_existing_account_if_needed()
+    target_dir = getattr(args, "directory", None) or Path.cwd()
+    target_profile = getattr(args, "profile", None)
+    if not target_profile:
+        cfg = core.load_config()
+        target_profile = cfg.get("active_profile", "default")
+
+    success, msg = core.link_directory(target_dir, target_profile)
+    if success:
+        print(colorize(f"✔ {msg}", GREEN + BOLD))
+        print(colorize(f"⚡ Any `agy` command inside this directory will automatically run under '@{target_profile}'", DIM))
+    else:
+        print(colorize(f"Error: {msg}", RED + BOLD))
+        sys.exit(1)
+
+
+def cmd_unlink(args: argparse.Namespace):
+    """Unlink a directory from its account profile."""
+    core.import_existing_account_if_needed()
+    target_dir = getattr(args, "directory", None) or Path.cwd()
+    success, msg = core.unlink_directory(target_dir)
+    if success:
+        print(colorize(f"✔ {msg}", GREEN + BOLD))
+    else:
+        print(colorize(f"Error: {msg}", RED + BOLD))
+        sys.exit(1)
+
+
+def cmd_links(args: argparse.Namespace):
+    """List all directory account auto-switching links."""
+    core.import_existing_account_if_needed()
+    links = core.list_directory_links()
+    if not links:
+        print(colorize("\nNo directories currently linked to accounts.", DIM))
+        print(f"To link current directory: {CYAN}agm link [profile]{RESET}\n")
+        return
+
+    cfg = core.load_config()
+    profiles = cfg.get("profiles", {})
+    current_dir = str(Path.cwd().resolve())
+
+    headers = ["Directory Path", "Profile", "Account Email", "Active Here"]
+    rows = []
+    for path_str, prof_name in sorted(links.items()):
+        prof_info = profiles.get(prof_name, {})
+        email = prof_info.get("email", "Unknown")
+        is_here = "● (active)" if current_dir == path_str or current_dir.startswith(path_str + "/") else ""
+        rows.append([
+            path_str,
+            colorize(prof_name, CYAN + BOLD),
+            email,
+            colorize(is_here, GREEN + BOLD) if is_here else "",
+        ])
+
+    print(colorize("\nDirectory Account Links:", BOLD))
+    render_table(headers, rows, ["L", "L", "L", "C"])
+    print()
+
+
+def cmd_config(args: argparse.Namespace):
+    """View or update profile configuration (e.g. git.name, git.email, description)."""
+    core.import_existing_account_if_needed()
+    profile = args.profile
+    key = getattr(args, "key", None)
+    val = getattr(args, "value", None)
+
+    if key and val is not None:
+        success, msg = core.set_profile_config(profile, key, val)
+        if success:
+            print(colorize(f"✔ {msg}", GREEN + BOLD))
+        else:
+            print(colorize(f"Error: {msg}", RED + BOLD))
+            sys.exit(1)
+    elif key:
+        curr_val = core.get_profile_config(profile, key)
+        if curr_val is not None:
+            print(curr_val)
+        else:
+            print(colorize("(not set)", DIM))
+    else:
+        conf = core.get_profile_config(profile)
+        if conf is None:
+            print(colorize(f"Error: Profile '{profile}' does not exist.", RED + BOLD))
+            sys.exit(1)
+        headers = ["Property", "Value"]
+        rows = []
+        for k, v in sorted(conf.items()):
+            rows.append([k, str(v)])
+        print(colorize(f"\nConfiguration for profile '{profile}':", BOLD))
+        render_table(headers, rows, ["L", "L"])
+        print()
+
+
+def cmd_usage(args: argparse.Namespace):
+    """Display storage and conversation usage across all profiles."""
+    core.import_existing_account_if_needed()
+    usage_list = core.get_all_profiles_usage()
+    if not usage_list:
+        print(colorize("No profiles configured.", DIM))
+        return
+
+    headers = ["Profile", "Account Email", "Token Status", "Disk Space", "Brain Size", "Conversations"]
+    rows = []
+    total_disk = 0
+    total_brain = 0
+    total_convs = 0
+
+    for u in usage_list:
+        total_disk += u["total_bytes"]
+        total_brain += u["brain_bytes"]
+        total_convs += u["conversations"]
+        status_str = badge(u["status"].value, GREEN if u["status"] == TokenStatus.ACTIVE else RED)
+        rows.append([
+            colorize(u["profile"], CYAN + BOLD),
+            u["email"],
+            status_str,
+            format_bytes(u["total_bytes"]),
+            format_bytes(u["brain_bytes"]),
+            str(u["conversations"]),
+        ])
+
+    print(colorize("\nAccount Resource & Storage Usage:", BOLD))
+    render_table(headers, rows, ["L", "L", "L", "R", "R", "R"])
+    print(colorize(f"Total: {format_bytes(total_disk)} disk used across {len(usage_list)} profiles ({total_convs} total conversations)\n", DIM))
+
+
+def cmd_export(args: argparse.Namespace):
+    """Export all profiles and tokens to a portable backup archive."""
+    core.import_existing_account_if_needed()
+    today_str = datetime.date.today().isoformat()
+    out_file = args.output or f"agm-backup-{today_str}.agm"
+    passphrase = getattr(args, "passphrase", None)
+
+    if not passphrase and not getattr(args, "no_passphrase", False):
+        import getpass
+        try:
+            p1 = getpass.getpass("Enter encryption passphrase (or Enter for unencrypted): ")
+            if p1:
+                p2 = getpass.getpass("Confirm passphrase: ")
+                if p1 != p2:
+                    print(colorize("Error: Passphrases do not match.", RED + BOLD))
+                    sys.exit(1)
+                passphrase = p1
+        except (KeyboardInterrupt, EOFError):
+            print("\nAborted.")
+            return
+
+    success, msg = core.export_profiles(out_file, passphrase=passphrase)
+    if success:
+        print(colorize(f"✔ {msg}", GREEN + BOLD))
+    else:
+        print(colorize(f"Error: {msg}", RED + BOLD))
+        sys.exit(1)
+
+
+def cmd_import(args: argparse.Namespace):
+    """Import profiles and tokens from a backup archive."""
+    core.import_existing_account_if_needed()
+    archive = args.archive
+    passphrase = getattr(args, "passphrase", None)
+
+    try:
+        with open(archive, "rb") as f:
+            first_line = f.readline()
+        if first_line.startswith(b"AGM_ENC_V1") and not passphrase:
+            import getpass
+            try:
+                passphrase = getpass.getpass("Enter decryption passphrase: ")
+            except (KeyboardInterrupt, EOFError):
+                print("\nAborted.")
+                return
+    except Exception as e:
+        print(colorize(f"Error reading file '{archive}': {e}", RED + BOLD))
+        sys.exit(1)
+
+    success, msg = core.import_profiles(archive, passphrase=passphrase)
+    if success:
+        print(colorize(f"✔ {msg}", GREEN + BOLD))
+    else:
+        print(colorize(f"Error: {msg}", RED + BOLD))
+        sys.exit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="agm",
@@ -409,6 +767,7 @@ def main():
 
     # list
     sub_list = subparsers.add_parser("list", aliases=["ls"], help="List all accounts, emails, and statuses")
+    sub_list.add_argument("-n", "--names", dest="names_only", action="store_true", help="Print only profile names")
     sub_list.set_defaults(func=cmd_list)
 
     # add
@@ -418,7 +777,6 @@ def main():
     sub_add.add_argument("--token-file", help="Import an existing antigravity-oauth-token file directly")
     sub_add.add_argument("--no-login", action="store_true", help="Create profile environment without launching OAuth")
     sub_add.set_defaults(func=cmd_add)
-
 
     # run
     sub_run = subparsers.add_parser("run", help="Run agy under a specific account profile (or default)")
@@ -432,9 +790,13 @@ def main():
     sub_cp.set_defaults(func=cmd_copy)
 
     # switch
-    sub_switch = subparsers.add_parser("switch", aliases=["use"], help="Set the default active account")
-    sub_switch.add_argument("profile", help="Profile to set as default")
+    sub_switch = subparsers.add_parser("switch", aliases=["use"], help="Set the default active account (or select interactively)")
+    sub_switch.add_argument("profile", nargs="?", default=None, help="Profile to set as default (or select interactively)")
     sub_switch.set_defaults(func=cmd_switch)
+
+    # select (interactive switch alias)
+    sub_select = subparsers.add_parser("select", help="Interactively select and switch active account")
+    sub_select.set_defaults(func=cmd_switch, profile=None)
 
     # auth / login
     sub_auth = subparsers.add_parser("auth", aliases=["login"], help="Authenticate or log into a profile")
@@ -465,6 +827,77 @@ def main():
     # pool
     sub_pool = subparsers.add_parser("pool", help="Execute with automatic failover across accounts")
     sub_pool.set_defaults(func=cmd_pool)
+
+    # sync
+    sub_sync = subparsers.add_parser("sync", help="Synchronize settings, skills, and MCP servers across profiles")
+    sub_sync.add_argument("src", nargs="?", default=None, help="Source profile (default: active profile)")
+    sub_sync.add_argument("dst", nargs="?", default=None, help="Target profile")
+    sub_sync.add_argument("--all", dest="all_profiles", action="store_true", help="Sync to all other configured profiles")
+    sub_sync.add_argument("--dry-run", action="store_true", help="Show what would be synced without copying")
+    sub_sync.set_defaults(func=cmd_sync)
+
+    # rename
+    sub_rename = subparsers.add_parser("rename", help="Rename an existing profile")
+    sub_rename.add_argument("old_name", help="Current name of the profile")
+    sub_rename.add_argument("new_name", help="New name for the profile")
+    sub_rename.set_defaults(func=cmd_rename)
+
+    # clean
+    sub_clean = subparsers.add_parser("clean", help="Clean old logs and cache files to reclaim disk space")
+    sub_clean.add_argument("profile", nargs="?", default=None, help="Profile to clean (default: all profiles)")
+    sub_clean.add_argument("--all", dest="all_profiles", action="store_true", help="Clean all profiles")
+    sub_clean.add_argument("--days", type=int, default=7, help="Minimum age in days of logs to remove (default: 7)")
+    sub_clean.set_defaults(func=cmd_clean)
+
+    # prompt
+    sub_prompt = subparsers.add_parser("prompt", help="Print active profile indicator for shell prompt")
+    sub_prompt.add_argument("-p", "--plain", action="store_true", help="Print without ANSI color codes")
+    sub_prompt.set_defaults(func=cmd_prompt)
+
+    # completion
+    sub_comp = subparsers.add_parser("completion", help="Generate or install shell autocompletion script")
+    sub_comp.add_argument("shell", nargs="?", default="bash", choices=["bash", "zsh", "fish"], help="Target shell")
+    sub_comp.add_argument("--install", action="store_true", help="Install completion script directly into ~/.bashrc / ~/.zshrc")
+    sub_comp.set_defaults(func=cmd_completion)
+
+    # link
+    sub_link = subparsers.add_parser("link", help="Link a directory to an account profile for auto-switching")
+    sub_link.add_argument("profile", nargs="?", default=None, help="Profile to link to this directory")
+    sub_link.add_argument("-d", "--dir", "--directory", dest="directory", default=None, help="Directory to link (defaults to current working directory)")
+    sub_link.set_defaults(func=cmd_link)
+
+    # unlink
+    sub_unlink = subparsers.add_parser("unlink", help="Unlink a directory from its account profile")
+    sub_unlink.add_argument("directory", nargs="?", default=None, help="Directory to unlink (defaults to current working directory)")
+    sub_unlink.set_defaults(func=cmd_unlink)
+
+    # links
+    sub_links = subparsers.add_parser("links", help="List all directory account auto-switching links")
+    sub_links.set_defaults(func=cmd_links)
+
+    # config
+    sub_cfg = subparsers.add_parser("config", help="View or update profile configuration (e.g. git.name, git.email)")
+    sub_cfg.add_argument("profile", help="Target profile")
+    sub_cfg.add_argument("key", nargs="?", default=None, help="Setting name (e.g. git.name, git.email, description)")
+    sub_cfg.add_argument("value", nargs="?", default=None, help="Setting value to set")
+    sub_cfg.set_defaults(func=cmd_config)
+
+    # usage
+    sub_usage = subparsers.add_parser("usage", help="Display storage, brain, and conversation usage across profiles")
+    sub_usage.set_defaults(func=cmd_usage)
+
+    # export
+    sub_exp = subparsers.add_parser("export", help="Export all profiles and tokens to a portable backup archive")
+    sub_exp.add_argument("-o", "--output", help="Output archive path (default: agm-backup-<date>.agm)")
+    sub_exp.add_argument("-p", "--passphrase", help="Passphrase to encrypt the backup")
+    sub_exp.add_argument("--no-passphrase", action="store_true", help="Create an unencrypted archive without prompting")
+    sub_exp.set_defaults(func=cmd_export)
+
+    # import
+    sub_imp = subparsers.add_parser("import", help="Import profiles and tokens from a backup archive")
+    sub_imp.add_argument("archive", help="Path to backup archive file")
+    sub_imp.add_argument("-p", "--passphrase", help="Passphrase to decrypt the backup")
+    sub_imp.set_defaults(func=cmd_import)
 
     args, extra = parser.parse_known_args()
 

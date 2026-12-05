@@ -29,12 +29,40 @@ def is_color_enabled() -> bool:
     return sys.stdout.isatty()
 
 
+def format_bytes(bytes_count: int) -> str:
+    """Format bytes into a human-readable string (B, KB, MB, GB)."""
+    if bytes_count < 1024:
+        return f"{bytes_count} B"
+    elif bytes_count < 1024 * 1024:
+        return f"{bytes_count / 1024:.1f} KB"
+    elif bytes_count < 1024 * 1024 * 1024:
+        return f"{bytes_count / (1024 * 1024):.1f} MB"
+    else:
+        return f"{bytes_count / (1024 * 1024 * 1024):.2f} GB"
+
+
 def colorize(text: Any, color: str) -> str:
     """Return text wrapped in color if enabled."""
     text_str = str(text)
     if not is_color_enabled():
         return text_str
     return f"{color}{text_str}{RESET}"
+
+
+def setup_readline_completion(options: List[str]):
+    """Enable smart Tab auto-completion in interactive terminal inputs."""
+    try:
+        import readline
+
+        def completer(text: str, state: int):
+            matches = [opt for opt in options if opt.lower().startswith(text.lower())]
+            return matches[state] if state < len(matches) else None
+
+        readline.set_completer(completer)
+        readline.parse_and_bind("tab: complete")
+        readline.set_completer_delims(" \t\n`~!@#$%^&*()=+[{]}\\|;:'\",<>/?")
+    except Exception:
+        pass
 
 
 def badge(status_text: str) -> str:
@@ -59,7 +87,7 @@ def print_banner():
 {CYAN + BOLD}   ___    ____  __  ___
   / _ |  / ___//  |/  /
  / __ | / (_ // /|_/ / 
-/_/ |_| \___//_/  /_/  {RESET}{DIM}Antigravity Multi-Account Manager v1.0.0{RESET}
+/_/ |_| \___//_/  /_/  {RESET}{DIM}Antigravity Multi-Account Manager v1.1.0{RESET}
 {DIM}Simultaneous sessions, zero token collisions, automatic pooling.{RESET}
 """
     print(banner)

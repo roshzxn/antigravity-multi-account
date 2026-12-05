@@ -114,6 +114,31 @@ class TestCLI(unittest.TestCase):
         self.assertIn("prof_b", cfg["profiles"])
         self.assertEqual(cfg["profiles"]["prof_b"]["email"], "copied@test.com")
 
+    def test_cli_completion(self):
+        args = cli.argparse.Namespace(shell="bash", install=False)
+        with patch("sys.stdout", new=io.StringIO()) as fake_out:
+            cli.cmd_completion(args)
+            self.assertIn("_agm_completions", fake_out.getvalue())
+            self.assertIn("_agy_completions", fake_out.getvalue())
+
+    def test_cli_completion_install(self):
+        args = cli.argparse.Namespace(shell="bash", install=True)
+        with patch("agm.core.install_shell_completions", return_value=(True, "Installed ok")) as mock_install:
+            with patch("sys.stdout", new=io.StringIO()) as fake_out:
+                cli.cmd_completion(args)
+                self.assertIn("Installed ok", fake_out.getvalue())
+                mock_install.assert_called_once()
+
+    def test_cli_switch_interactive_with_tab_support(self):
+        core.create_profile("target_prof")
+        args = cli.argparse.Namespace(profile=None)
+        with patch("builtins.input", return_value="target_prof"):
+            with patch("agm.cli.setup_readline_completion") as mock_readline:
+                with patch("sys.stdout", new=io.StringIO()) as fake_out:
+                    cli.cmd_switch(args)
+                    mock_readline.assert_called_once()
+                    self.assertIn("target_prof", fake_out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

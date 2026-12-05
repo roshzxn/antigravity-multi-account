@@ -26,8 +26,10 @@ mkdir -p "$BIN_DIR"
 mkdir -p "$HOME/.local/share"
 
 # Link or update share directory
-rm -rf "$SHARE_DIR"
-ln -sf "$PROJECT_DIR" "$SHARE_DIR"
+if [ "$PROJECT_DIR" != "$SHARE_DIR" ]; then
+    rm -rf "$SHARE_DIR"
+    ln -sf "$PROJECT_DIR" "$SHARE_DIR"
+fi
 
 # Install binary entrypoints
 cat << 'EOF' > "$BIN_DIR/agm"
@@ -65,15 +67,105 @@ agy() {
     else
         agm run "$@"
     fi
-}'
+}
+
+# Antigravity Multi-Account Tab Completion
+_agm_get_profiles() {
+    if [ -d "$HOME/.config/agy-accounts/profiles" ]; then
+        command ls -1 "$HOME/.config/agy-accounts/profiles" 2>/dev/null
+    else
+        agm list --names 2>/dev/null || true
+    fi
+}
+
+_agm_completions() {
+    local cur prev subcommands
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+    subcommands="list ls add auth login run switch use select copy cp whoami doctor remove rm env pool sync rename clean prompt completion link unlink links config usage export import"
+
+    if [ "$COMP_CWORD" -eq 1 ]; then
+        COMPREPLY=( $(compgen -W "$subcommands" -- "$cur") )
+        return 0
+    fi
+
+    case "$prev" in
+        switch|use|select|run|auth|login|remove|rm|env|rename|clean|config)
+            local profiles
+            profiles="$(_agm_get_profiles)"
+            COMPREPLY=( $(compgen -W "$profiles" -- "$cur") )
+            return 0
+            ;;
+        link)
+            if [ "$COMP_CWORD" -eq 2 ]; then
+                COMPREPLY=( $(compgen -d -- "$cur") )
+            elif [ "$COMP_CWORD" -eq 3 ]; then
+                local profiles
+                profiles="$(_agm_get_profiles)"
+                COMPREPLY=( $(compgen -W "$profiles" -- "$cur") )
+            fi
+            return 0
+            ;;
+        unlink)
+            COMPREPLY=( $(compgen -d -- "$cur") )
+            return 0
+            ;;
+        copy|cp)
+            local profiles
+            profiles="$(_agm_get_profiles)"
+            COMPREPLY=( $(compgen -W "$profiles" -- "$cur") )
+            return 0
+            ;;
+        sync)
+            local profiles
+            profiles="$(_agm_get_profiles)"
+            COMPREPLY=( $(compgen -W "$profiles --all --dry-run" -- "$cur") )
+            return 0
+            ;;
+        completion)
+            COMPREPLY=( $(compgen -W "bash zsh fish --install" -- "$cur") )
+            return 0
+            ;;
+    esac
+}
+complete -F _agm_completions agm 2>/dev/null || true
+complete -F _agm_completions agy-multi 2>/dev/null || true
+
+_agy_completions() {
+    local cur prev
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+    if [[ "$cur" == @* ]]; then
+        local prefix="${cur#@}"
+        local profiles
+        profiles="$(_agm_get_profiles)"
+        local matches=()
+        for p in $profiles; do
+            if [[ "$p" == "$prefix"* ]]; then
+                matches+=( "@$p" )
+            fi
+        done
+        COMPREPLY=( "${matches[@]}" )
+        return 0
+    elif [[ "$prev" == "--profile" || "$prev" == "-P" ]]; then
+        local profiles
+        profiles="$(_agm_get_profiles)"
+        COMPREPLY=( $(compgen -W "$profiles" -- "$cur") )
+        return 0
+    fi
+}
+complete -F _agy_completions agy 2>/dev/null || true'
 
 for rc_file in "$HOME/.bashrc" "$HOME/.zshrc"; do
     if [ -f "$rc_file" ]; then
         if grep -q "Antigravity Multi-Account Integration" "$rc_file"; then
+            sed -i '/# Antigravity Multi-Account Integration/,/complete -F _agy_completions agy/d' "$rc_file" 2>/dev/null || true
             sed -i '/# Antigravity Multi-Account Integration/,/^[[:space:]]*}[[:space:]]*$/d' "$rc_file" 2>/dev/null || true
         fi
         echo "$SHELL_SNIPPET" >> "$rc_file"
-        echo -e "✔ Configured shell dispatcher in ${BOLD}$rc_file${RESET}"
+        echo -e "✔ Configured shell dispatcher and Tab completion in ${BOLD}$rc_file${RESET}"
     fi
 done
 

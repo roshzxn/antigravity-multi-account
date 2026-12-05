@@ -191,6 +191,115 @@ class TestCore(unittest.TestCase):
         meta = core.inspect_token_file(dst_tok)
         self.assertEqual(meta.email, "shared@domain.com")
 
+    def test_completion_scripts_and_installation(self):
+        bash_script = core.get_bash_completion_script()
+        self.assertIn("_agm_completions", bash_script)
+        self.assertIn("_agy_completions", bash_script)
+        self.assertIn("complete -F _agy_completions agy", bash_script)
+
+        zsh_script = core.get_zsh_completion_script()
+        self.assertIn("compdef _agm agm agy-multi", zsh_script)
+
+        # Test installing shell completions
+        mock_home = self.test_dir / "user_home"
+        mock_home.mkdir(parents=True, exist_ok=True)
+        bashrc = mock_home / ".bashrc"
+        bashrc.write_text("# existing bashrc\n")
+
+        with unittest.mock.patch.object(core, "REAL_HOME", mock_home):
+            success, msg = core.install_shell_completions("bash")
+            self.assertTrue(success)
+            content = bashrc.read_text()
+            self.assertIn("# Antigravity Multi-Account Completion", content)
+            self.assertIn("_agm_completions", content)
+
+    def test_rename_and_clean_profiles(self):
+        core.create_profile("renameme")
+        renamed, msg = core.rename_profile("renameme", "renamed_ok")
+        self.assertTrue(renamed)
+        cfg = core.load_config()
+        self.assertIn("renamed_ok", cfg["profiles"])
+        self.assertNotIn("renameme", cfg["profiles"])
+
+        # Test clean cache
+        res = core.clean_profile_cache("renamed_ok")
+        self.assertIn("files_removed", res)
+
+    def test_directory_linking_and_resolution(self):
+        core.create_profile("work_prof")
+        proj_dir = self.test_dir / "my_project"
+        sub_dir = proj_dir / "src" / "deep"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Link directory
+        success, msg = core.link_directory(proj_dir, "work_prof")
+        self.assertTrue(success)
+        links = core.list_directory_links()
+        self.assertIn(str(proj_dir.resolve()), links)
+        self.assertEqual(links[str(proj_dir.resolve())], "work_prof")
+
+        # 2. Resolve directory and subdirectories
+        resolved = core.resolve_directory_profile(proj_dir)
+        self.assertEqual(resolved, "work_prof")
+        sub_resolved = core.resolve_directory_profile(sub_dir)
+        self.assertEqual(sub_resolved, "work_prof")
+
+        # 3. .agmrc resolution
+        other_dir = self.test_dir / "other_project"
+        other_dir.mkdir(parents=True, exist_ok=True)
+        (other_dir / ".agmrc").write_text("work_prof\n")
+        self.assertEqual(core.resolve_directory_profile(other_dir), "work_prof")
+
+        # 4. Unlink directory
+        unlinked, _ = core.unlink_directory(proj_dir)
+        self.assertTrue(unlinked)
+        self.assertIsNone(core.resolve_directory_profile(proj_dir))
+
+    def test_profile_git_identity_override(self):
+        core.create_profile("git_user")
+        success, _ = core.set_profile_config("git_user", "git.name", "Arun Roshan (Work)")
+        self.assertTrue(success)
+        success, _ = core.set_profile_config("git_user", "git.email", "work@company.com")
+        self.assertTrue(success)
+
+        self.assertEqual(core.get_profile_config("git_user", "git_name"), "Arun Roshan (Work)")
+        self.assertEqual(core.get_profile_config("git_user", "git_email"), "work@company.com")
+
+        gitconfig = core.get_profile_dir("git_user") / ".gitconfig"
+        self.assertTrue(gitconfig.is_file())
+        self.assertFalse(gitconfig.is_symlink())
+        content = gitconfig.read_text(encoding="utf-8")
+        self.assertIn("name = Arun Roshan (Work)", content)
+        self.assertIn("email = work@company.com", content)
+
+    def test_profile_usage_stats(self):
+        core.create_profile("usage_prof")
+        u = core.get_profile_usage("usage_prof")
+        self.assertEqual(u["profile"], "usage_prof")
+        self.assertIn("total_bytes", u)
+        self.assertIn("brain_bytes", u)
+        self.assertIn("conversations", u)
+
+        all_u = core.get_all_profiles_usage()
+        self.assertTrue(len(all_u) >= 1)
+
+    def test_export_and_import_profiles(self):
+        core.create_profile("exp_prof")
+        archive_path = self.test_dir / "backup.agm"
+
+        # Export with encryption
+        exported, msg = core.export_profiles(archive_path, passphrase="secret_password")
+        self.assertTrue(exported)
+        self.assertTrue(archive_path.is_file())
+
+        # Wrong passphrase fails
+        bad_import, err = core.import_profiles(archive_path, passphrase="wrong_pass")
+        self.assertFalse(bad_import)
+
+        # Correct passphrase succeeds
+        ok_import, ok_msg = core.import_profiles(archive_path, passphrase="secret_password")
+        self.assertTrue(ok_import)
+
 
 if __name__ == "__main__":
     unittest.main()

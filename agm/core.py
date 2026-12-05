@@ -4,14 +4,18 @@ Core profile and account management logic for Antigravity Multi-Account Manager 
 
 import base64
 import datetime
+import io
 import json
 import os
 from pathlib import Path
 import pwd
+import re
 import shutil
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+import tarfile
+import time
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from agm.models import AccountProfile, TokenMetadata, TokenStatus
 
@@ -215,9 +219,47 @@ def setup_shadow_home(profile_dir: Path):
         except OSError:
             pass
 
-    # 3. Symlink essential user dotfiles for Git, SSH, shells, toolchains
+    # 3. Git identity configuration: custom profile identity or symlink to user's real .gitconfig
+    cfg = load_config()
+    profile_info = cfg.get("profiles", {}).get(profile_dir.name, {})
+    git_name = profile_info.get("git_name")
+    git_email = profile_info.get("git_email")
+    dest_gitconfig = profile_dir / ".gitconfig"
+
+    if git_name or git_email:
+        if dest_gitconfig.is_symlink() or dest_gitconfig.exists():
+            try:
+                dest_gitconfig.unlink()
+            except OSError:
+                pass
+        real_gitconfig = REAL_HOME / ".gitconfig"
+        content = ""
+        if real_gitconfig.exists():
+            content += f"[include]\n    path = {real_gitconfig}\n\n"
+        content += "[user]\n"
+        if git_name:
+            content += f"    name = {git_name}\n"
+        if git_email:
+            content += f"    email = {git_email}\n"
+        try:
+            dest_gitconfig.write_text(content, encoding="utf-8")
+        except OSError:
+            pass
+    else:
+        if dest_gitconfig.is_file() and not dest_gitconfig.is_symlink():
+            try:
+                dest_gitconfig.unlink()
+            except OSError:
+                pass
+        source = REAL_HOME / ".gitconfig"
+        if source.exists() and not dest_gitconfig.exists():
+            try:
+                dest_gitconfig.symlink_to(source, target_is_directory=False)
+            except OSError:
+                pass
+
+    # Essential user dotfiles for SSH, shells, toolchains
     dotfiles_to_link = [
-        ".gitconfig",
         ".ssh",
         ".bashrc",
         ".profile",
@@ -349,7 +391,7 @@ def get_default_authenticated_profile() -> str:
 def get_effective_profile(requested_name: Optional[str] = None):
     """
     Resolve the target profile to use for execution.
-    - If no profile is requested (None or empty), uses the active profile (or 'default').
+    - If no profile is requested (None or empty), checks directory link or uses the active profile.
     - If a specific profile is requested, it MUST run under that profile so credentials
       and sessions are never cross-pollinated or silently redirected.
     - If the profile does not exist, returns (None, False, error_message).
@@ -360,6 +402,9 @@ def get_effective_profile(requested_name: Optional[str] = None):
     cfg = load_config()
 
     if not requested_name:
+        linked = resolve_directory_profile()
+        if linked and linked in cfg.get("profiles", {}):
+            return (linked, False, None)
         active = cfg.get("active_profile", "default")
         return (active, False, None)
 
@@ -652,7 +697,11 @@ fi
 
 if [[ "$URL" == *"accounts.google.com"* ]]; then
     # 1. Force account selection parameter so Google always shows the account chooser
-    if [[ "$URL" != *"prompt="* ]]; then
+    if [[ "$URL" == *"prompt="* ]]; then
+        if [[ "$URL" != *"select_account"* ]]; then
+            URL=$(echo "$URL" | sed -E 's/prompt=([^&]*)/prompt=select_account%20\1/')
+        fi
+    else
         if [[ "$URL" == *"?"* ]]; then
             URL="${URL}&prompt=select_account"
         else
@@ -671,47 +720,47 @@ if [[ "$URL" == *"accounts.google.com"* ]]; then
     echo "  $URL" >&2
     echo "" >&2
     echo "  IMPORTANT INSTRUCTIONS:" >&2
-    echo "  1. On the Google sign-in screen, choose or sign into your OTHER / NEW account." >&2
-    echo "  2. Do NOT click an account that is already used by another Antigravity profile." >&2
-    echo "  3. If your browser automatically selects the wrong account, copy and paste" >&2
-    echo "     the URL above into an Incognito/Private window or another browser profile." >&2
+    echo "  1. An Incognito / Private window is opened so Google won't auto-pick your default account." >&2
+    echo "  2. Sign into your OTHER / SECOND Google account in that window." >&2
+    echo "  3. If you are already signed into your second account in a regular browser profile," >&2
+    echo "     simply copy the Direct OAuth URL above and paste it into that browser tab." >&2
     echo "================================================================================" >&2
     echo "" >&2
 
-    # 3. Detect default browser and launch
+    # 3. Detect default browser and launch in Incognito / Private mode
     DEFAULT_DESKTOP=$(xdg-settings get default-web-browser 2>/dev/null || true)
 
     if [ -n "$BROWSER" ] && command -v "$BROWSER" &>/dev/null; then
-        "$BROWSER" "$URL" >/dev/null 2>&1 &
+        "$BROWSER" --incognito "$URL" >/dev/null 2>&1 || "$BROWSER" "$URL" >/dev/null 2>&1 &
         exit 0
     fi
 
     if [[ "$DEFAULT_DESKTOP" == *"brave"* ]] && command -v brave-browser &>/dev/null; then
-        brave-browser "$URL" >/dev/null 2>&1 &
+        brave-browser --incognito "$URL" >/dev/null 2>&1 &
         exit 0
     elif [[ "$DEFAULT_DESKTOP" == *"chrome"* ]] && command -v google-chrome &>/dev/null; then
-        google-chrome "$URL" >/dev/null 2>&1 &
+        google-chrome --incognito "$URL" >/dev/null 2>&1 &
         exit 0
     elif [[ "$DEFAULT_DESKTOP" == *"chrome"* ]] && command -v google-chrome-stable &>/dev/null; then
-        google-chrome-stable "$URL" >/dev/null 2>&1 &
+        google-chrome-stable --incognito "$URL" >/dev/null 2>&1 &
         exit 0
     elif [[ "$DEFAULT_DESKTOP" == *"firefox"* ]] && command -v firefox &>/dev/null; then
-        firefox "$URL" >/dev/null 2>&1 &
+        firefox --private-window "$URL" >/dev/null 2>&1 &
         exit 0
     fi
 
     # Fallback to available browsers
     if command -v brave-browser &>/dev/null; then
-        brave-browser "$URL" >/dev/null 2>&1 &
+        brave-browser --incognito "$URL" >/dev/null 2>&1 &
         exit 0
     elif command -v google-chrome &>/dev/null; then
-        google-chrome "$URL" >/dev/null 2>&1 &
+        google-chrome --incognito "$URL" >/dev/null 2>&1 &
         exit 0
     elif command -v google-chrome-stable &>/dev/null; then
-        google-chrome-stable "$URL" >/dev/null 2>&1 &
+        google-chrome-stable --incognito "$URL" >/dev/null 2>&1 &
         exit 0
     elif command -v firefox &>/dev/null; then
-        firefox "$URL" >/dev/null 2>&1 &
+        firefox --private-window "$URL" >/dev/null 2>&1 &
         exit 0
     fi
 fi
@@ -769,4 +818,745 @@ def run_profile_command(
         )
         update_profile_info(name)
         return proc.returncode
+
+
+def rename_profile(old_name: str, new_name: str) -> Tuple[bool, str]:
+    """Rename an existing profile, its shadow home, and associated metadata."""
+    cfg = load_config()
+    profiles = cfg.get("profiles", {})
+    if old_name not in profiles:
+        return False, f"Profile '{old_name}' does not exist."
+
+    if not new_name or not re.match(r"^[a-zA-Z0-9_\-]+$", new_name):
+        return False, "New profile name must contain only letters, numbers, underscores, or hyphens."
+
+    if new_name in profiles:
+        return False, f"A profile named '{new_name}' already exists."
+
+    old_dir = get_profile_dir(old_name)
+    new_dir = get_profile_dir(new_name)
+
+    if old_dir.exists():
+        try:
+            old_dir.rename(new_dir)
+        except OSError as e:
+            return False, f"Failed to rename directory: {e}"
+
+    profile_data = profiles.pop(old_name)
+    profile_data["name"] = new_name
+    profile_data["path"] = str(new_dir)
+    profiles[new_name] = profile_data
+
+    if cfg.get("active_profile") == old_name:
+        cfg["active_profile"] = new_name
+        try:
+            ACTIVE_PROFILE_FILE.write_text(f"{new_name}\n", encoding="utf-8")
+        except Exception:
+            pass
+
+    save_config(cfg)
+    return True, f"Renamed profile '{old_name}' to '{new_name}'."
+
+
+def sync_profile_assets(
+    src_profile: str, dst_profile: str, dry_run: bool = False
+) -> Tuple[bool, List[str], str]:
+    """
+    Synchronize non-sensitive configuration assets (settings.json, skills, mcp)
+    from src_profile to dst_profile while preserving tokens and conversation history.
+    """
+    cfg = load_config()
+    profiles = cfg.get("profiles", {})
+    if src_profile not in profiles:
+        return False, [], f"Source profile '{src_profile}' does not exist."
+    if dst_profile not in profiles:
+        return False, [], f"Destination profile '{dst_profile}' does not exist."
+    if src_profile == dst_profile:
+        return False, [], "Source and destination profiles cannot be the same."
+
+    src_gemini_cli = get_profile_dir(src_profile) / ".gemini" / "antigravity-cli"
+    dst_gemini_cli = get_profile_dir(dst_profile) / ".gemini" / "antigravity-cli"
+    dst_gemini_cli.mkdir(parents=True, exist_ok=True)
+
+    synced_items: List[str] = []
+
+    # 1. settings.json
+    src_settings = src_gemini_cli / "settings.json"
+    dst_settings = dst_gemini_cli / "settings.json"
+    if src_settings.is_file():
+        synced_items.append("settings.json")
+        if not dry_run:
+            shutil.copy2(src_settings, dst_settings)
+
+    # 2. skills/
+    src_skills = src_gemini_cli / "skills"
+    dst_skills = dst_gemini_cli / "skills"
+    if src_skills.is_dir():
+        synced_items.append("skills/")
+        if not dry_run:
+            shutil.copytree(src_skills, dst_skills, dirs_exist_ok=True)
+
+    # 3. mcp/
+    src_mcp = src_gemini_cli / "mcp"
+    dst_mcp = dst_gemini_cli / "mcp"
+    if src_mcp.is_dir():
+        synced_items.append("mcp/")
+        if not dry_run:
+            shutil.copytree(src_mcp, dst_mcp, dirs_exist_ok=True)
+
+    if not synced_items:
+        return True, [], f"No transferable configuration assets found in '{src_profile}'."
+
+    action = "Would sync" if dry_run else "Successfully synchronized"
+    return True, synced_items, f"{action} assets from '{src_profile}' to '{dst_profile}'."
+
+
+def clean_profile_cache(profile_name: str, max_age_days: int = 7) -> Dict[str, Any]:
+    """Clean old logs, crash reports, and temporary caches in a profile."""
+    profile_dir = get_profile_dir(profile_name)
+    gemini_cli = profile_dir / ".gemini" / "antigravity-cli"
+
+    cutoff_time = time.time() - (max_age_days * 86400)
+    files_removed = 0
+    bytes_freed = 0
+
+    if not gemini_cli.exists():
+        return {"profile": profile_name, "files_removed": 0, "bytes_freed": 0}
+
+    # Clean logs
+    log_dir = gemini_cli / "log"
+    if log_dir.is_dir():
+        for f in log_dir.glob("cli-*.log"):
+            try:
+                if f.is_file() and f.stat().st_mtime < cutoff_time:
+                    bytes_freed += f.stat().st_size
+                    f.unlink()
+                    files_removed += 1
+            except OSError:
+                pass
+
+    # Clean crashes
+    crashes_dir = gemini_cli / "crashes"
+    if crashes_dir.is_dir():
+        for f in crashes_dir.iterdir():
+            try:
+                if f.is_file() and f.stat().st_mtime < cutoff_time:
+                    bytes_freed += f.stat().st_size
+                    f.unlink()
+                    files_removed += 1
+            except OSError:
+                pass
+
+    # Clean cache
+    cache_dir = gemini_cli / "cache"
+    if cache_dir.is_dir():
+        for f in cache_dir.rglob("*"):
+            try:
+                if f.is_file() and f.stat().st_mtime < cutoff_time:
+                    bytes_freed += f.stat().st_size
+                    f.unlink()
+                    files_removed += 1
+            except OSError:
+                pass
+
+    return {
+        "profile": profile_name,
+        "files_removed": files_removed,
+        "bytes_freed": bytes_freed,
+    }
+
+
+def clean_all_profiles_cache(max_age_days: int = 7) -> Dict[str, Any]:
+    """Clean old logs and caches across all configured profiles."""
+    cfg = load_config()
+    total_files = 0
+    total_bytes = 0
+    details = []
+
+    for name in cfg.get("profiles", {}).keys():
+        res = clean_profile_cache(name, max_age_days)
+        total_files += res["files_removed"]
+        total_bytes += res["bytes_freed"]
+        details.append(res)
+
+    return {
+        "total_files_removed": total_files,
+        "total_bytes_freed": total_bytes,
+        "details": details,
+    }
+
+
+def link_directory(dir_path: Union[str, Path], profile_name: str) -> Tuple[bool, str]:
+    """Link a filesystem directory to an Antigravity account profile."""
+    cfg = load_config()
+    if profile_name not in cfg.get("profiles", {}):
+        return False, f"Profile '{profile_name}' does not exist."
+
+    resolved = str(Path(dir_path).expanduser().resolve())
+    cfg.setdefault("directory_links", {})
+    cfg["directory_links"][resolved] = profile_name
+    save_config(cfg)
+    return True, f"Directory '{resolved}' successfully linked to profile '{profile_name}'."
+
+
+def unlink_directory(dir_path: Union[str, Path]) -> Tuple[bool, str]:
+    """Unlink a filesystem directory from its profile."""
+    cfg = load_config()
+    resolved = str(Path(dir_path).expanduser().resolve())
+    links = cfg.get("directory_links", {})
+    if resolved in links:
+        prof = links.pop(resolved)
+        save_config(cfg)
+        return True, f"Unlinked directory '{resolved}' (was linked to profile '{prof}')."
+    return False, f"No link found for directory '{resolved}'."
+
+
+def list_directory_links() -> Dict[str, str]:
+    """Return dictionary of linked directory paths to profile names."""
+    cfg = load_config()
+    return dict(cfg.get("directory_links", {}))
+
+
+def resolve_directory_profile(target_dir: Optional[Union[str, Path]] = None) -> Optional[str]:
+    """
+    Find which profile is associated with target_dir.
+    Checks:
+      1. .agmrc in target_dir or any parent directory.
+      2. directory_links in config.json matching target_dir or any parent directory.
+    """
+    if target_dir is None:
+        target_dir = Path.cwd()
+    else:
+        target_dir = Path(target_dir).expanduser()
+
+    try:
+        resolved = target_dir.resolve()
+    except Exception:
+        resolved = target_dir
+
+    cfg = load_config()
+    links = cfg.get("directory_links", {})
+    valid_profiles = set(cfg.get("profiles", {}).keys())
+
+    curr = resolved
+    for p in [curr] + list(curr.parents):
+        agmrc = p / ".agmrc"
+        if agmrc.is_file():
+            try:
+                prof = agmrc.read_text(encoding="utf-8").strip()
+                if prof in valid_profiles:
+                    return prof
+            except Exception:
+                pass
+
+        p_str = str(p)
+        if p_str in links:
+            prof = links[p_str]
+            if prof in valid_profiles:
+                return prof
+
+    return None
+
+
+def set_profile_config(profile_name: str, key: str, value: Any) -> Tuple[bool, str]:
+    """Set a configuration property for a profile (e.g. git.name, git.email, description)."""
+    cfg = load_config()
+    if profile_name not in cfg.get("profiles", {}):
+        return False, f"Profile '{profile_name}' does not exist."
+
+    norm_key = key.lower().replace(".", "_").replace("-", "_")
+    valid_keys = {"git_name", "git_email", "description", "auto_refresh"}
+    if norm_key not in valid_keys:
+        return False, f"Invalid config key '{key}'. Valid keys: {', '.join(sorted(valid_keys))}"
+
+    if norm_key == "auto_refresh":
+        if isinstance(value, str):
+            value = value.lower() in ("true", "1", "yes")
+        else:
+            value = bool(value)
+
+    cfg["profiles"][profile_name][norm_key] = value
+    save_config(cfg)
+
+    # If git configuration was modified, refresh shadow home
+    if norm_key in ("git_name", "git_email"):
+        prof_dir = get_profile_dir(profile_name)
+        if prof_dir.is_dir():
+            setup_shadow_home(prof_dir)
+
+    return True, f"Updated '{key}' = '{value}' for profile '{profile_name}'."
+
+
+def get_profile_config(profile_name: str, key: Optional[str] = None) -> Any:
+    """Get configuration dictionary or specific key for a profile."""
+    cfg = load_config()
+    if profile_name not in cfg.get("profiles", {}):
+        return None
+    prof_data = cfg["profiles"][profile_name]
+    if key is None:
+        return dict(prof_data)
+    norm_key = key.lower().replace(".", "_").replace("-", "_")
+    return prof_data.get(norm_key)
+
+
+def get_profile_usage(profile_name: str) -> Dict[str, Any]:
+    """Collect disk and conversation usage stats for a profile."""
+    prof_dir = get_profile_dir(profile_name)
+    gemini_cli = prof_dir / ".gemini" / "antigravity-cli"
+
+    def dir_size(p: Path) -> int:
+        total = 0
+        if not p.is_dir():
+            return 0
+        try:
+            for entry in p.rglob("*"):
+                try:
+                    if entry.is_file() and not entry.is_symlink():
+                        total += entry.stat().st_size
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        return total
+
+    brain_dir = gemini_cli / "brain"
+    conv_dir = gemini_cli / "conversations"
+
+    brain_bytes = dir_size(brain_dir)
+    total_bytes = dir_size(prof_dir)
+
+    conv_count = 0
+    if conv_dir.is_dir():
+        try:
+            conv_count = sum(1 for f in conv_dir.iterdir() if f.suffix in (".db", ".jsonl"))
+        except OSError:
+            pass
+
+    tok_file = gemini_cli / "antigravity-oauth-token"
+    meta = inspect_token_file(tok_file)
+
+    return {
+        "profile": profile_name,
+        "email": meta.email,
+        "status": meta.status,
+        "total_bytes": total_bytes,
+        "brain_bytes": brain_bytes,
+        "conversations": conv_count,
+    }
+
+
+def get_all_profiles_usage() -> List[Dict[str, Any]]:
+    """Return usage statistics for all configured profiles."""
+    cfg = load_config()
+    return [get_profile_usage(name) for name in cfg.get("profiles", {}).keys()]
+
+
+def export_profiles(output_file: Union[str, Path], passphrase: Optional[str] = None) -> Tuple[bool, str]:
+    """
+    Export all profiles, oauth tokens, settings, and configs into a portable archive.
+    If passphrase is provided, the archive is encrypted with AES-256 (Fernet with PBKDF2).
+    """
+    ensure_base_dirs()
+    output_path = Path(output_file).expanduser().resolve()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        if CONFIG_FILE.exists():
+            tar.add(CONFIG_FILE, arcname="config.json")
+
+        cfg = load_config()
+        for name in cfg.get("profiles", {}).keys():
+            pdir = get_profile_dir(name)
+            if not pdir.is_dir():
+                continue
+
+            cli_dir = pdir / ".gemini" / "antigravity-cli"
+            token_file = cli_dir / "antigravity-oauth-token"
+            settings_file = cli_dir / "settings.json"
+            gitconfig_file = pdir / ".gitconfig"
+
+            if token_file.exists():
+                tar.add(token_file, arcname=f"profiles/{name}/antigravity-oauth-token")
+            if settings_file.exists():
+                tar.add(settings_file, arcname=f"profiles/{name}/settings.json")
+            if gitconfig_file.is_file() and not gitconfig_file.is_symlink():
+                tar.add(gitconfig_file, arcname=f"profiles/{name}/.gitconfig")
+
+    raw_bytes = buf.getvalue()
+
+    if passphrase:
+        try:
+            from cryptography.fernet import Fernet
+            from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+            from cryptography.hazmat.primitives import hashes
+
+            salt = os.urandom(16)
+            kdf = PBKDF2HMAC(
+                algorithm=hashes.SHA256(),
+                length=32,
+                salt=salt,
+                iterations=100000,
+            )
+            key = base64.urlsafe_b64encode(kdf.derive(passphrase.encode("utf-8")))
+            f = Fernet(key)
+            encrypted = f.encrypt(raw_bytes)
+
+            with open(output_path, "wb") as out:
+                out.write(b"AGM_ENC_V1\n" + salt + b"\n" + encrypted)
+            return True, f"Encrypted backup successfully exported to '{output_path}'."
+        except Exception as e:
+            return False, f"Encryption failed: {e}"
+    else:
+        with open(output_path, "wb") as out:
+            out.write(raw_bytes)
+        return True, f"Backup successfully exported to '{output_path}'."
+
+
+def import_profiles(archive_file: Union[str, Path], passphrase: Optional[str] = None) -> Tuple[bool, str]:
+    """
+    Import and restore profiles, tokens, and settings from a backup archive.
+    """
+    archive_path = Path(archive_file).expanduser().resolve()
+    if not archive_path.is_file():
+        return False, f"File '{archive_path}' does not exist."
+
+    with open(archive_path, "rb") as f:
+        data = f.read()
+
+    if data.startswith(b"AGM_ENC_V1\n"):
+        if not passphrase:
+            return False, "This backup is encrypted. A passphrase is required."
+        try:
+            from cryptography.fernet import Fernet
+            from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+            from cryptography.hazmat.primitives import hashes
+
+            header, salt, encrypted = data.split(b"\n", 2)
+            kdf = PBKDF2HMAC(
+                algorithm=hashes.SHA256(),
+                length=32,
+                salt=salt,
+                iterations=100000,
+            )
+            key = base64.urlsafe_b64encode(kdf.derive(passphrase.encode("utf-8")))
+            f = Fernet(key)
+            raw_bytes = f.decrypt(encrypted)
+        except Exception:
+            return False, "Failed to decrypt archive. Invalid passphrase or corrupted file."
+    else:
+        raw_bytes = data
+
+    try:
+        buf = io.BytesIO(raw_bytes)
+        with tarfile.open(fileobj=buf, mode="r:gz") as tar:
+            members = tar.getmembers()
+            for m in members:
+                if m.name == "config.json":
+                    extracted = tar.extractfile(m)
+                    if extracted:
+                        new_cfg = json.load(extracted)
+                        curr_cfg = load_config()
+                        curr_cfg.setdefault("profiles", {}).update(new_cfg.get("profiles", {}))
+                        if "directory_links" in new_cfg:
+                            curr_cfg.setdefault("directory_links", {}).update(new_cfg["directory_links"])
+                        save_config(curr_cfg)
+                elif m.name.startswith("profiles/"):
+                    parts = m.name.split("/")
+                    if len(parts) >= 3:
+                        pname = parts[1]
+                        fname = parts[2]
+                        pdir = get_profile_dir(pname)
+                        setup_shadow_home(pdir)
+                        cli_dir = pdir / ".gemini" / "antigravity-cli"
+                        cli_dir.mkdir(parents=True, exist_ok=True)
+                        extracted = tar.extractfile(m)
+                        if extracted:
+                            if fname in ("antigravity-oauth-token", "settings.json"):
+                                target_path = cli_dir / fname
+                                target_path.write_bytes(extracted.read())
+                                if fname == "antigravity-oauth-token":
+                                    target_path.chmod(0o600)
+                            elif fname == ".gitconfig":
+                                target_path = pdir / fname
+                                target_path.write_bytes(extracted.read())
+
+        cfg = load_config()
+        for name in cfg.get("profiles", {}).keys():
+            update_profile_info(name)
+            setup_shadow_home(get_profile_dir(name))
+
+        return True, f"Successfully restored {len(cfg.get('profiles', {}))} profiles from backup."
+    except Exception as e:
+        return False, f"Failed to import backup: {e}"
+
+
+def get_active_profile_fast() -> str:
+    """Fast check for currently active profile (optimized for shell prompts)."""
+    env_prof = os.environ.get("AGM_PROFILE")
+    if env_prof:
+        return env_prof
+    try:
+        if ACTIVE_PROFILE_FILE.exists():
+            val = ACTIVE_PROFILE_FILE.read_text(encoding="utf-8").strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    return "default"
+
+
+def get_bash_completion_script() -> str:
+    return """# agm and agy bash completion
+_agm_get_profiles() {
+    if [ -d "$HOME/.config/agy-accounts/profiles" ]; then
+        command ls -1 "$HOME/.config/agy-accounts/profiles" 2>/dev/null
+    else
+        agm list --names 2>/dev/null || true
+    fi
+}
+
+_agm_completions() {
+    local cur prev subcommands
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+    subcommands="list ls add auth login run switch use select copy cp whoami doctor remove rm env pool sync rename clean prompt completion link unlink links config usage export import"
+
+    if [ "$COMP_CWORD" -eq 1 ]; then
+        COMPREPLY=( $(compgen -W "$subcommands" -- "$cur") )
+        return 0
+    fi
+
+    case "$prev" in
+        switch|use|select|run|auth|login|remove|rm|env|rename|clean|config)
+            local profiles
+            profiles="$(_agm_get_profiles)"
+            COMPREPLY=( $(compgen -W "$profiles" -- "$cur") )
+            return 0
+            ;;
+        link)
+            if [ "$COMP_CWORD" -eq 2 ]; then
+                COMPREPLY=( $(compgen -d -- "$cur") )
+            elif [ "$COMP_CWORD" -eq 3 ]; then
+                local profiles
+                profiles="$(_agm_get_profiles)"
+                COMPREPLY=( $(compgen -W "$profiles" -- "$cur") )
+            fi
+            return 0
+            ;;
+        unlink)
+            COMPREPLY=( $(compgen -d -- "$cur") )
+            return 0
+            ;;
+        copy|cp)
+            local profiles
+            profiles="$(_agm_get_profiles)"
+            COMPREPLY=( $(compgen -W "$profiles" -- "$cur") )
+            return 0
+            ;;
+        sync)
+            local profiles
+            profiles="$(_agm_get_profiles)"
+            COMPREPLY=( $(compgen -W "$profiles --all --dry-run" -- "$cur") )
+            return 0
+            ;;
+        completion)
+            COMPREPLY=( $(compgen -W "bash zsh fish --install" -- "$cur") )
+            return 0
+            ;;
+    esac
+}
+complete -F _agm_completions agm 2>/dev/null || true
+complete -F _agm_completions agy-multi 2>/dev/null || true
+
+_agy_completions() {
+    local cur prev
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+    if [[ "$cur" == @* ]]; then
+        local prefix="${cur#@}"
+        local profiles
+        profiles="$(_agm_get_profiles)"
+        local matches=()
+        for p in $profiles; do
+            if [[ "$p" == "$prefix"* ]]; then
+                matches+=( "@$p" )
+            fi
+        done
+        COMPREPLY=( "${matches[@]}" )
+        return 0
+    elif [[ "$prev" == "--profile" || "$prev" == "-P" ]]; then
+        local profiles
+        profiles="$(_agm_get_profiles)"
+        COMPREPLY=( $(compgen -W "$profiles" -- "$cur") )
+        return 0
+    fi
+}
+complete -F _agy_completions agy 2>/dev/null || true
+"""
+
+
+def get_zsh_completion_script() -> str:
+    return """#compdef agm agy agy-multi
+_agm() {
+    local -a subcommands
+    subcommands=(
+        'list:List all accounts, emails, and statuses'
+        'ls:List all accounts, emails, and statuses'
+        'add:Add a new Google account profile'
+        'auth:Authenticate or log into a profile'
+        'login:Authenticate or log into a profile'
+        'run:Run agy within profile environment'
+        'switch:Switch active default account'
+        'use:Switch active default account'
+        'select:Interactively select active account'
+        'copy:Copy credentials between profiles'
+        'cp:Copy credentials between profiles'
+        'whoami:Display current active account'
+        'doctor:Run system diagnostics'
+        'remove:Delete a profile'
+        'rm:Delete a profile'
+        'env:Print shell export statements'
+        'pool:Execute with automatic failover'
+        'sync:Synchronize settings and skills across profiles'
+        'rename:Rename a profile'
+        'clean:Clean cache and stale logs'
+        'prompt:Print active profile for shell prompts'
+        'completion:Generate shell autocompletion script'
+        'link:Link a directory to an account profile'
+        'unlink:Unlink a directory from its profile'
+        'links:List all directory account links'
+        'config:Configure profile properties'
+        'usage:Display storage and conversation usage'
+        'export:Export all profiles and tokens to backup archive'
+        'import:Import profiles and tokens from backup archive'
+    )
+
+    if (( CURRENT == 2 )); then
+        _describe 'command' subcommands
+    else
+        case "$words[2]" in
+            switch|use|select|run|auth|login|remove|rm|env|rename|copy|cp|clean|config)
+                local -a profiles
+                profiles=(${(f)"$(agm list --names 2>/dev/null)"})
+                _describe 'profile' profiles
+                ;;
+            link)
+                if (( CURRENT == 3 )); then
+                    _files -/
+                elif (( CURRENT == 4 )); then
+                    local -a profiles
+                    profiles=(${(f)"$(agm list --names 2>/dev/null)"})
+                    _describe 'profile' profiles
+                fi
+                ;;
+            unlink)
+                _files -/
+                ;;
+            sync)
+                local -a profiles
+                profiles=(${(f)"$(agm list --names 2>/dev/null)"})
+                profiles+=("--all" "--dry-run")
+                _describe 'profile or option' profiles
+                ;;
+            completion)
+                _values 'shell' bash zsh fish
+                ;;
+        esac
+    fi
+}
+
+_agy() {
+    if [[ "$words[CURRENT]" == @* ]]; then
+        local -a profiles at_profiles
+        profiles=(${(f)"$(agm list --names 2>/dev/null)"})
+        for p in $profiles; do
+            at_profiles+=("@$p")
+        done
+        _describe 'profile' at_profiles
+    fi
+}
+
+compdef _agm agm agy-multi
+compdef _agy agy
+"""
+
+
+def get_fish_completion_script() -> str:
+    return """# fish completion for agm and agy
+function __agm_profiles
+    agm list --names 2>/dev/null
+end
+
+complete -c agm -f
+complete -c agm -n "__fish_use_subcommand" -a list -d "List all accounts, emails, and statuses"
+complete -c agm -n "__fish_use_subcommand" -a add -d "Add a new Google account profile"
+complete -c agm -n "__fish_use_subcommand" -a auth -d "Authenticate or log into a profile"
+complete -c agm -n "__fish_use_subcommand" -a run -d "Run agy within profile environment"
+complete -c agm -n "__fish_use_subcommand" -a switch -d "Switch active default account"
+complete -c agm -n "__fish_use_subcommand" -a select -d "Interactively select active account"
+complete -c agm -n "__fish_use_subcommand" -a copy -d "Copy credentials between profiles"
+complete -c agm -n "__fish_use_subcommand" -a whoami -d "Display current active account"
+complete -c agm -n "__fish_use_subcommand" -a doctor -d "Run system diagnostics"
+complete -c agm -n "__fish_use_subcommand" -a remove -d "Delete a profile"
+complete -c agm -n "__fish_use_subcommand" -a env -d "Print shell export statements"
+complete -c agm -n "__fish_use_subcommand" -a pool -d "Execute with automatic failover"
+complete -c agm -n "__fish_use_subcommand" -a sync -d "Synchronize settings across profiles"
+complete -c agm -n "__fish_use_subcommand" -a rename -d "Rename a profile"
+complete -c agm -n "__fish_use_subcommand" -a clean -d "Clean cache and stale logs"
+complete -c agm -n "__fish_use_subcommand" -a prompt -d "Print active profile for shell prompt"
+complete -c agm -n "__fish_use_subcommand" -a completion -d "Generate shell completion script"
+complete -c agm -n "__fish_use_subcommand" -a link -d "Link a directory to an account profile"
+complete -c agm -n "__fish_use_subcommand" -a unlink -d "Unlink a directory from its profile"
+complete -c agm -n "__fish_use_subcommand" -a links -d "List all directory account links"
+complete -c agm -n "__fish_use_subcommand" -a config -d "Configure profile properties"
+complete -c agm -n "__fish_use_subcommand" -a usage -d "Display storage and conversation usage"
+complete -c agm -n "__fish_use_subcommand" -a export -d "Export profiles to backup archive"
+complete -c agm -n "__fish_use_subcommand" -a import -d "Import profiles from backup archive"
+
+for cmd in switch select run auth login remove rm env rename copy cp clean config
+    complete -c agm -n "__fish_seen_subcommand_from $cmd" -a "(__agm_profiles)"
+end
+"""
+
+
+def install_shell_completions(target_shell: Optional[str] = None) -> Tuple[bool, str]:
+    """Install shell completion hooks into ~/.bashrc and/or ~/.zshrc."""
+    real_home = REAL_HOME
+    installed_files = []
+
+    bash_rc = real_home / ".bashrc"
+    zsh_rc = real_home / ".zshrc"
+
+    bash_script = get_bash_completion_script()
+    zsh_script = get_zsh_completion_script()
+
+    targets = []
+    if target_shell in ("bash", None) and bash_rc.exists():
+        targets.append((bash_rc, bash_script, "bash"))
+    if target_shell in ("zsh", None) and zsh_rc.exists():
+        targets.append((zsh_rc, zsh_script, "zsh"))
+
+    if not targets:
+        return False, "No supported shell configuration file (~/.bashrc or ~/.zshrc) found."
+
+    marker_start = "# Antigravity Multi-Account Completion"
+    marker_end = "# End Antigravity Multi-Account Completion"
+
+    for rc_path, script, _ in targets:
+        try:
+            content = rc_path.read_text(encoding="utf-8")
+            pattern = re.compile(rf"{re.escape(marker_start)}.*?{re.escape(marker_end)}\n?", re.DOTALL)
+            content = pattern.sub("", content)
+            block = f"\n{marker_start}\n{script.strip()}\n{marker_end}\n"
+            content += block
+            rc_path.write_text(content, encoding="utf-8")
+            installed_files.append(str(rc_path.name))
+        except Exception as e:
+            return False, f"Failed to update {rc_path}: {e}"
+
+    return True, f"Installed autocompletion in: {', '.join(installed_files)}"
+
 
