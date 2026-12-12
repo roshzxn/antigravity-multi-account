@@ -28,7 +28,8 @@ _agm() {
         'unlink:Unlink a directory from its profile'
         'links:List all directory account links'
         'config:Configure profile properties'
-        'usage:Display storage and conversation usage'
+        'usage:Display live quota, storage, and conversation usage'
+        'quota:Display live quota, storage, and conversation usage'
         'export:Export all profiles and tokens to backup archive'
         'import:Import profiles and tokens from backup archive'
     )
@@ -41,6 +42,12 @@ _agm() {
                 local -a profiles
                 profiles=(${(f)"$(agm list --names 2>/dev/null)"})
                 _describe 'profile' profiles
+                ;;
+            usage|quota)
+                local -a profiles
+                profiles=(${(f)"$(agm list --names 2>/dev/null)"})
+                profiles+=("--json" "--local" "--no-quota" "--cached" "--verbose" "--sort")
+                _describe 'profile or option' profiles
                 ;;
             link)
                 if (( CURRENT == 3 )); then

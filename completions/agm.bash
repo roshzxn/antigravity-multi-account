@@ -12,7 +12,7 @@ _agm_completions() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-    subcommands="list ls add auth login run switch use select copy cp whoami doctor remove rm env pool sync rename clean prompt completion link unlink links config usage export import"
+    subcommands="list ls add auth login run switch use select copy cp whoami doctor remove rm env pool sync rename clean prompt completion link unlink links config usage quota export import"
 
     if [ "$COMP_CWORD" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "$subcommands" -- "$cur") )
@@ -24,6 +24,12 @@ _agm_completions() {
             local profiles
             profiles="$(_agm_get_profiles)"
             COMPREPLY=( $(compgen -W "$profiles" -- "$cur") )
+            return 0
+            ;;
+        usage|quota)
+            local profiles
+            profiles="$(_agm_get_profiles)"
+            COMPREPLY=( $(compgen -W "$profiles --json --local --no-quota --cached --verbose --sort" -- "$cur") )
             return 0
             ;;
         link)

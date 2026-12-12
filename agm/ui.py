@@ -2,9 +2,13 @@
 Terminal UI, Unicode box-drawing tables, color badges, and formatting for agm.
 """
 
+import datetime
 import os
+import re
 import sys
 from typing import Any, List, Optional
+
+from agm.models import parse_iso_datetime
 
 # ANSI Color Codes
 BOLD = "\033[1m"
@@ -105,7 +109,6 @@ def render_table(headers: List[str], rows: List[List[str]], alignments: Optional
     aligns = alignments or ["L"] * num_cols
 
     # Calculate max visible width for each column (stripping ANSI codes for length)
-    import re
     ansi_escape = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
     def visible_len(s: str) -> int:
@@ -161,3 +164,108 @@ def print_step(step_num: int, total_steps: int, title: str):
     """Print a progress step."""
     prefix = colorize(f"[{step_num}/{total_steps}]", CYAN + BOLD)
     print(f"\n{prefix} {BOLD}{title}{RESET}")
+
+
+def _current_time_like(dt: datetime.datetime) -> datetime.datetime:
+    """Return current time matching dt's timezone awareness."""
+    if dt.tzinfo is not None:
+        return datetime.datetime.now(datetime.timezone.utc).astimezone(dt.tzinfo)
+    return datetime.datetime.now()
+
+
+def format_duration_until(iso_str: Optional[str], now: Optional[datetime.datetime] = None) -> str:
+    """Format time remaining until an ISO-8601 timestamp (e.g., '4h 58m', '2d 20h')."""
+    dt = parse_iso_datetime(iso_str)
+    if dt is None:
+        return ""
+    ref = now or _current_time_like(dt)
+    if dt.tzinfo is not None and ref.tzinfo is None:
+        ref = ref.replace(tzinfo=datetime.timezone.utc)
+    elif dt.tzinfo is None and ref.tzinfo is not None:
+        ref = ref.replace(tzinfo=None)
+
+    total_seconds = int((dt - ref).total_seconds())
+    if total_seconds <= 0:
+        return "now"
+    if total_seconds < 60:
+        return "<1m"
+
+    total_minutes = total_seconds // 60
+    days, rem_minutes = divmod(total_minutes, 1440)
+    hours, minutes = divmod(rem_minutes, 60)
+
+    if days > 0:
+        return f"{days}d {hours}h"
+    if hours > 0:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m"
+
+
+def format_relative_age(iso_str: Optional[str], now: Optional[datetime.datetime] = None) -> str:
+    """Format elapsed time since an ISO-8601 timestamp (e.g., '15s ago', '3m ago')."""
+    dt = parse_iso_datetime(iso_str)
+    if dt is None:
+        return ""
+    ref = now or _current_time_like(dt)
+    if dt.tzinfo is not None and ref.tzinfo is None:
+        ref = ref.replace(tzinfo=datetime.timezone.utc)
+    elif dt.tzinfo is None and ref.tzinfo is not None:
+        ref = ref.replace(tzinfo=None)
+
+    total_seconds = max(0, int((ref - dt).total_seconds()))
+    if total_seconds < 60:
+        return f"{total_seconds}s ago"
+    total_minutes = total_seconds // 60
+    if total_minutes < 60:
+        return f"{total_minutes}m ago"
+    hours = total_minutes // 60
+    if hours < 24:
+        return f"{hours}h ago"
+    days = hours // 24
+    return f"{days}d ago"
+
+
+def format_local_reset_time(iso_str: Optional[str]) -> str:
+    """Convert an ISO-8601 timestamp into local system time string."""
+    dt = parse_iso_datetime(iso_str)
+    if dt is None:
+        return iso_str or "Unknown"
+    if dt.tzinfo is not None:
+        dt = dt.astimezone()
+    tz_label = dt.tzname() or ""
+    formatted = dt.strftime("%Y-%m-%d %H:%M")
+    return f"{formatted} {tz_label}".strip()
+
+
+def quota_color(fraction: float) -> str:
+    """Select an ANSI color matching the remaining quota level."""
+    clamped = max(0.0, min(1.0, float(fraction)))
+    if clamped >= 0.50:
+        return GREEN
+    if clamped >= 0.20:
+        return YELLOW
+    if clamped <= 0.05:
+        return RED + BOLD
+    return RED
+
+
+def render_quota_bar(fraction: float, width: int = 6) -> str:
+    """Render a compact color-coded progress bar for remaining quota."""
+    clamped = max(0.0, min(1.0, float(fraction)))
+    filled = int(round(clamped * width))
+    if clamped > 0.0 and filled == 0:
+        filled = 1
+    bar = ("█" * filled) + ("░" * (width - filled))
+    return colorize(bar, quota_color(clamped))
+
+
+def format_quota_cell(fraction: float, reset_time: Optional[str] = None, width: int = 6) -> str:
+    """Format a table cell combining a progress bar, rounded percentage, and reset countdown."""
+    clamped = max(0.0, min(1.0, float(fraction)))
+    pct_int = int(round(clamped * 100))
+    pct_str = colorize(f"{pct_int}%", quota_color(clamped))
+    bar = render_quota_bar(clamped, width=width)
+    countdown = format_duration_until(reset_time)
+    if countdown:
+        return f"{bar} {pct_str} {colorize('(' + countdown + ')', DIM)}"
+    return f"{bar} {pct_str}"

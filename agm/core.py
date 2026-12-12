@@ -3,6 +3,7 @@ Core profile and account management logic for Antigravity Multi-Account Manager 
 """
 
 import base64
+import concurrent.futures
 import datetime
 import io
 import json
@@ -11,13 +12,22 @@ from pathlib import Path
 import pwd
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tarfile
 import time
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
-from agm.models import AccountProfile, TokenMetadata, TokenStatus
+from agm.models import (
+    AccountProfile,
+    ProfileQuota,
+    QuotaBucket,
+    QuotaGroup,
+    TokenMetadata,
+    TokenStatus,
+    parse_iso_datetime,
+)
 
 
 def get_real_home() -> Path:
@@ -1099,56 +1109,544 @@ def get_profile_config(profile_name: str, key: Optional[str] = None) -> Any:
     return prof_data.get(norm_key)
 
 
-def get_profile_usage(profile_name: str) -> Dict[str, Any]:
-    """Collect disk and conversation usage stats for a profile."""
-    prof_dir = get_profile_dir(profile_name)
-    gemini_cli = prof_dir / ".gemini" / "antigravity-cli"
+def _get_usage_cache_file() -> Path:
+    """Return the path to the usage cache file under the active CONFIG_DIR."""
+    return CONFIG_DIR / "usage_cache.json"
 
-    def dir_size(p: Path) -> int:
-        total = 0
-        if not p.is_dir():
-            return 0
+
+def _dir_size_bytes(path: Path) -> int:
+    """Recursively compute size in bytes of regular non-symlink files in path."""
+    if not path.is_dir() or path.is_symlink():
+        return 0
+    total = 0
+    stack = [str(path)]
+    while stack:
+        current = stack.pop()
         try:
-            for entry in p.rglob("*"):
-                try:
-                    if entry.is_file() and not entry.is_symlink():
-                        total += entry.stat().st_size
-                except OSError:
-                    pass
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                        elif entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                    except OSError:
+                        pass
         except OSError:
             pass
-        return total
+    return total
+
+
+def _count_db_conversations(db_path: Path) -> int:
+    """Count conversations recorded in conversation_summaries.db using read-only SQLite."""
+    if not db_path.is_file():
+        return 0
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        try:
+            cur = conn.execute("SELECT COUNT(*) FROM conversation_summaries")
+            row = cur.fetchone()
+            return int(row[0]) if row and row[0] is not None else 0
+        finally:
+            conn.close()
+    except Exception:
+        return 0
+
+
+def _count_history_prompts(history_path: Path) -> int:
+    """Count non-empty prompt entries in history.jsonl."""
+    if not history_path.is_file():
+        return 0
+    try:
+        with open(history_path, "r", encoding="utf-8", errors="replace") as f:
+            return sum(1 for line in f if line.strip())
+    except OSError:
+        return 0
+
+
+def get_profile_usage(
+    profile_name: str,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Collect local disk, cache, prompt, and conversation usage stats for a profile."""
+    cfg_data = cfg if cfg is not None else load_config()
+    active_profile = cfg_data.get("active_profile", "default")
+    prof_data = cfg_data.get("profiles", {}).get(profile_name, {})
+
+    prof_dir = get_profile_dir(profile_name)
+    gemini_cli = prof_dir / ".gemini" / "antigravity-cli"
 
     brain_dir = gemini_cli / "brain"
     conv_dir = gemini_cli / "conversations"
 
-    brain_bytes = dir_size(brain_dir)
-    total_bytes = dir_size(prof_dir)
+    brain_bytes = _dir_size_bytes(brain_dir)
+    total_bytes = _dir_size_bytes(prof_dir)
+    cache_bytes = (
+        _dir_size_bytes(gemini_cli / "log")
+        + _dir_size_bytes(gemini_cli / "crashes")
+        + _dir_size_bytes(gemini_cli / "cache")
+    )
 
-    conv_count = 0
+    conv_file_count = 0
     if conv_dir.is_dir():
         try:
-            conv_count = sum(1 for f in conv_dir.iterdir() if f.suffix in (".db", ".jsonl"))
+            conv_file_count = sum(1 for f in conv_dir.iterdir() if f.suffix in (".db", ".jsonl"))
         except OSError:
             pass
 
+    db_conv_count = _count_db_conversations(gemini_cli / "conversation_summaries.db")
+    conv_count = max(conv_file_count, db_conv_count)
+    prompts_count = _count_history_prompts(gemini_cli / "history.jsonl")
+
     tok_file = gemini_cli / "antigravity-oauth-token"
     meta = inspect_token_file(tok_file)
+    email = meta.email if meta.email != "Unknown" else prof_data.get("email", "Unknown")
 
     return {
         "profile": profile_name,
-        "email": meta.email,
+        "email": email,
         "status": meta.status,
+        "is_active": (profile_name == active_profile),
+        "created_at": prof_data.get("created_at"),
+        "last_used": prof_data.get("last_used"),
         "total_bytes": total_bytes,
         "brain_bytes": brain_bytes,
+        "cache_bytes": cache_bytes,
         "conversations": conv_count,
+        "prompts": prompts_count,
     }
 
 
 def get_all_profiles_usage() -> List[Dict[str, Any]]:
-    """Return usage statistics for all configured profiles."""
+    """Return local usage statistics for all configured profiles."""
     cfg = load_config()
-    return [get_profile_usage(name) for name in cfg.get("profiles", {}).keys()]
+    return [get_profile_usage(name, cfg=cfg) for name in cfg.get("profiles", {}).keys()]
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", text or "")
+
+
+def _extract_json_object(text: str) -> Optional[Dict[str, Any]]:
+    """Parse JSON object from CLI stdout, tolerating leading spinner or diagnostic lines."""
+    clean = _strip_ansi(text).strip()
+    if not clean:
+        return None
+    try:
+        parsed = json.loads(clean)
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        pass
+
+    start = clean.find("{")
+    end = clean.rfind("}")
+    if start != -1 and end > start:
+        try:
+            parsed = json.loads(clean[start : end + 1])
+            return parsed if isinstance(parsed, dict) else None
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+def _utc_now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def parse_agy_usage_output(
+    profile_name: str,
+    stdout: str,
+    stderr: str,
+    returncode: int,
+) -> ProfileQuota:
+    """Parse output from `agy usage --json` into a typed ProfileQuota object."""
+    now_iso = _utc_now_iso()
+    payload = _extract_json_object(stdout)
+    combined_text = _strip_ansi(f"{stderr}\n{stdout}").strip()
+    lower_text = combined_text.lower()
+
+    if payload and payload.get("status") == "SUCCESS":
+        cmd_data = payload.get("command", {}).get("data", {})
+        if not isinstance(cmd_data, dict):
+            cmd_data = {}
+
+        groups: List[QuotaGroup] = []
+        raw_groups = cmd_data.get("groups") or []
+        if isinstance(raw_groups, list):
+            for raw_group in raw_groups:
+                if not isinstance(raw_group, dict):
+                    continue
+                buckets: List[QuotaBucket] = []
+                for raw_b in raw_group.get("buckets") or []:
+                    if not isinstance(raw_b, dict):
+                        continue
+                    raw_frac = raw_b.get("remaining_fraction")
+                    try:
+                        frac = float(raw_frac) if raw_frac is not None else 0.0
+                    except (TypeError, ValueError):
+                        frac = 0.0
+                    buckets.append(
+                        QuotaBucket(
+                            id=str(raw_b.get("id", "")),
+                            name=str(raw_b.get("name", "")),
+                            window=str(raw_b.get("window", "")),
+                            remaining_fraction=frac,
+                            reset_time=raw_b.get("reset_time"),
+                            description=raw_b.get("description"),
+                        )
+                    )
+                groups.append(
+                    QuotaGroup(
+                        name=str(raw_group.get("name", "Models")),
+                        description=raw_group.get("description"),
+                        buckets=buckets,
+                    )
+                )
+
+        return ProfileQuota(
+            profile=profile_name,
+            status="ok",
+            groups=groups,
+            description=cmd_data.get("description"),
+            fetched_at=now_iso,
+        )
+
+    if "please sign in" in lower_text or "not logged in" in lower_text or "unauthenticated" in lower_text:
+        return ProfileQuota(
+            profile=profile_name,
+            status="needs_login",
+            error="Needs login",
+            fetched_at=now_iso,
+        )
+
+    if "not eligible" in lower_text or "eligibility check" in lower_text:
+        lines = [ln.strip() for ln in combined_text.splitlines() if ln.strip()]
+        detail = lines[0] if lines else "Account is not eligible for Antigravity"
+        return ProfileQuota(
+            profile=profile_name,
+            status="ineligible",
+            error=detail[:200],
+            fetched_at=now_iso,
+        )
+
+    if payload:
+        err_msg = payload.get("error") or payload.get("response") or f"Status: {payload.get('status', 'error')}"
+        if isinstance(err_msg, dict):
+            err_msg = err_msg.get("message") or json.dumps(err_msg)
+        clean_err = re.sub(r"^error:\s*", "", str(err_msg).strip(), flags=re.IGNORECASE)
+        return ProfileQuota(
+            profile=profile_name,
+            status="error",
+            error=clean_err[:120],
+            fetched_at=now_iso,
+        )
+
+    lines = [ln.strip() for ln in combined_text.splitlines() if ln.strip()]
+    err_detail = lines[0] if lines else f"agy exited with code {returncode}"
+    err_detail = re.sub(r"^error:\s*", "", err_detail, flags=re.IGNORECASE)
+    return ProfileQuota(
+        profile=profile_name,
+        status="error",
+        error=err_detail[:120],
+        fetched_at=now_iso,
+    )
+
+
+def get_profile_quota(profile_name: str, timeout: int = 25) -> ProfileQuota:
+    """
+    Fetch live Antigravity quota usage for a profile using `agy usage --json`
+    under its isolated shadow home without mutating `last_used`.
+    """
+    profile_dir = get_profile_dir(profile_name)
+    token_file = profile_dir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    meta = inspect_token_file(token_file)
+
+    if meta.status == TokenStatus.MISSING:
+        return ProfileQuota(profile=profile_name, status="needs_login", error="No OAuth token")
+    if meta.status == TokenStatus.EXPIRED:
+        return ProfileQuota(profile=profile_name, status="expired", error="Token expired")
+    if meta.status == TokenStatus.ERROR:
+        return ProfileQuota(profile=profile_name, status="error", error="Invalid token file")
+
+    agy_bin = shutil.which("agy")
+    if not agy_bin:
+        return ProfileQuota(
+            profile=profile_name,
+            status="missing_binary",
+            error="`agy` binary not found in PATH",
+        )
+
+    env = get_profile_env(profile_name)
+    try:
+        proc = subprocess.run(
+            [agy_bin, "usage", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return parse_agy_usage_output(profile_name, proc.stdout, proc.stderr, proc.returncode)
+    except subprocess.TimeoutExpired:
+        return ProfileQuota(
+            profile=profile_name,
+            status="timeout",
+            error=f"Timed out after {timeout}s",
+            fetched_at=_utc_now_iso(),
+        )
+    except OSError as exc:
+        return ProfileQuota(
+            profile=profile_name,
+            status="error",
+            error=str(exc)[:120],
+            fetched_at=_utc_now_iso(),
+        )
+
+
+def quota_from_dict(data: Dict[str, Any]) -> ProfileQuota:
+    """Reconstruct a ProfileQuota object from serialized JSON dictionary."""
+    groups: List[QuotaGroup] = []
+    for raw_g in data.get("groups") or []:
+        if not isinstance(raw_g, dict):
+            continue
+        buckets: List[QuotaBucket] = []
+        for raw_b in raw_g.get("buckets") or []:
+            if not isinstance(raw_b, dict):
+                continue
+            raw_frac = raw_b.get("remaining_fraction")
+            frac = float(raw_frac) if raw_frac is not None else 0.0
+            buckets.append(
+                QuotaBucket(
+                    id=str(raw_b.get("id", "")),
+                    name=str(raw_b.get("name", "")),
+                    window=str(raw_b.get("window", "")),
+                    remaining_fraction=frac,
+                    reset_time=raw_b.get("reset_time"),
+                    description=raw_b.get("description"),
+                )
+            )
+        groups.append(
+            QuotaGroup(
+                name=str(raw_g.get("name", "Models")),
+                description=raw_g.get("description"),
+                buckets=buckets,
+            )
+        )
+    return ProfileQuota(
+        profile=str(data.get("profile", "")),
+        status=str(data.get("status", "error")),
+        groups=groups,
+        description=data.get("description"),
+        error=data.get("error"),
+        fetched_at=data.get("fetched_at"),
+        from_cache=bool(data.get("from_cache", False)),
+    )
+
+
+def load_usage_cache() -> Dict[str, Any]:
+    """Load cached per-profile quota snapshots from usage_cache.json."""
+    cache_file = _get_usage_cache_file()
+    if not cache_file.is_file():
+        return {"profiles": {}}
+    try:
+        with open(cache_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("profiles"), dict):
+            return data
+    except Exception:
+        pass
+    return {"profiles": {}}
+
+
+def save_usage_cache(cache_data: Dict[str, Any]) -> None:
+    """Persist per-profile quota snapshots to usage_cache.json."""
+    ensure_base_dirs()
+    cache_file = _get_usage_cache_file()
+    try:
+        with open(cache_file, "w", encoding="utf-8") as f:
+            json.dump(cache_data, f, indent=2)
+    except OSError:
+        pass
+
+
+def _is_cache_entry_fresh(entry: Dict[str, Any], max_age_seconds: int) -> bool:
+    if entry.get("status") not in ("ok", "ineligible", "needs_login", "expired"):
+        return False
+    fetched_dt = parse_iso_datetime(entry.get("fetched_at"))
+    if fetched_dt is None:
+        return False
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if fetched_dt.tzinfo is None:
+        fetched_dt = fetched_dt.replace(tzinfo=datetime.timezone.utc)
+    age_seconds = (now - fetched_dt).total_seconds()
+    return 0 <= age_seconds <= max_age_seconds
+
+
+def _select_recommended_profile(entries: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Select the authenticated profile with the highest remaining quota headroom."""
+    candidates: List[Tuple[Tuple[int, float, float, float, int], Dict[str, Any], ProfileQuota]] = []
+    for entry in entries:
+        quota: Optional[ProfileQuota] = entry.get("quota")
+        if quota is None or quota.status != "ok" or not quota.groups:
+            continue
+        min_all = quota.min_fraction(None)
+        if min_all is None:
+            continue
+        min_weekly = quota.min_fraction("weekly")
+        min_5h = quota.min_fraction("5h")
+        weekly_score = min_weekly if min_weekly is not None else min_all
+        five_h_score = min_5h if min_5h is not None else min_all
+        usable = 1 if min_all > 0.0 else 0
+        active_tie = 1 if entry.get("is_active") else 0
+        score = (usable, min_all, weekly_score, five_h_score, active_tie)
+        candidates.append((score, entry, quota))
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    best_score, best_entry, best_quota = candidates[0]
+    if best_score[0] == 0:
+        return None
+
+    min_5h = best_quota.min_fraction("5h")
+    min_weekly = best_quota.min_fraction("weekly")
+    return {
+        "profile": best_entry["profile"],
+        "email": best_entry["email"],
+        "is_active": best_entry["is_active"],
+        "min_5h_percent": round(min_5h * 100.0, 1) if min_5h is not None else None,
+        "min_weekly_percent": round(min_weekly * 100.0, 1) if min_weekly is not None else None,
+    }
+
+
+def get_all_profiles_usage_details(
+    profile_names: Optional[List[str]] = None,
+    include_quota: bool = True,
+    use_cache: bool = False,
+    cache_ttl: int = 300,
+    max_workers: int = 6,
+    timeout: int = 25,
+    on_progress: Optional[Callable[[int, int, str], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Aggregate local usage/activity stats and live Antigravity quota across profiles.
+    Fetches live quota concurrently across profiles using isolated shadow homes.
+    """
+    import_existing_account_if_needed()
+    cfg = load_config()
+    configured_profiles = cfg.get("profiles", {})
+
+    if profile_names is not None:
+        target_names = [p for p in profile_names if p in configured_profiles]
+    else:
+        target_names = list(configured_profiles.keys())
+
+    entries: List[Dict[str, Any]] = [
+        get_profile_usage(name, cfg=cfg) for name in target_names
+    ]
+
+    if include_quota and target_names:
+        cache_data = load_usage_cache()
+        cached_profiles = cache_data.get("profiles", {})
+        quotas_by_name: Dict[str, ProfileQuota] = {}
+        to_fetch: List[str] = []
+
+        for name in target_names:
+            if use_cache and name in cached_profiles and _is_cache_entry_fresh(cached_profiles[name], cache_ttl):
+                q = quota_from_dict(cached_profiles[name])
+                q.from_cache = True
+                quotas_by_name[name] = q
+            else:
+                to_fetch.append(name)
+
+        if to_fetch:
+            total_fetch = len(to_fetch)
+            completed = 0
+            worker_count = max(1, min(total_fetch, max_workers))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as executor:
+                future_map = {
+                    executor.submit(get_profile_quota, name, timeout): name
+                    for name in to_fetch
+                }
+                for future in concurrent.futures.as_completed(future_map):
+                    name = future_map[future]
+                    try:
+                        quota_res = future.result()
+                    except Exception as exc:
+                        quota_res = ProfileQuota(
+                            profile=name,
+                            status="error",
+                            error=str(exc)[:120],
+                            fetched_at=_utc_now_iso(),
+                        )
+                    quotas_by_name[name] = quota_res
+                    if quota_res.status in ("ok", "ineligible", "needs_login", "expired"):
+                        cached_profiles[name] = quota_res.to_dict()
+                        cached_profiles[name]["from_cache"] = False
+                    completed += 1
+                    if on_progress:
+                        on_progress(completed, total_fetch, name)
+
+            cache_data["profiles"] = cached_profiles
+            save_usage_cache(cache_data)
+
+        for entry in entries:
+            entry["quota"] = quotas_by_name.get(entry["profile"])
+    else:
+        for entry in entries:
+            entry["quota"] = None
+
+    total_disk = sum(e["total_bytes"] for e in entries)
+    total_brain = sum(e["brain_bytes"] for e in entries)
+    total_cache = sum(e["cache_bytes"] for e in entries)
+    total_convs = sum(e["conversations"] for e in entries)
+    total_prompts = sum(e["prompts"] for e in entries)
+    authenticated = sum(
+        1
+        for e in entries
+        if e["status"] in (TokenStatus.ACTIVE_AUTO_REFRESH, TokenStatus.ACTIVE)
+    )
+    quota_ok = sum(1 for e in entries if e.get("quota") and e["quota"].status == "ok")
+    needs_login = sum(
+        1
+        for e in entries
+        if (e["status"] == TokenStatus.MISSING)
+        or (e.get("quota") and e["quota"].status == "needs_login")
+    )
+    rate_limited = sum(
+        1
+        for e in entries
+        if e.get("quota")
+        and e["quota"].status == "ok"
+        and e["quota"].min_fraction(None) is not None
+        and e["quota"].min_fraction(None) <= 0.0
+    )
+
+    recommended = _select_recommended_profile(entries) if include_quota else None
+
+    return {
+        "profiles": entries,
+        "summary": {
+            "total_profiles": len(entries),
+            "active_profile": cfg.get("active_profile", "default"),
+            "authenticated_profiles": authenticated,
+            "quota_ok_profiles": quota_ok,
+            "needs_login_profiles": needs_login,
+            "rate_limited_profiles": rate_limited,
+            "total_bytes": total_disk,
+            "total_brain_bytes": total_brain,
+            "total_cache_bytes": total_cache,
+            "total_conversations": total_convs,
+            "total_prompts": total_prompts,
+            "recommended_profile": recommended,
+        },
+    }
 
 
 def export_profiles(output_file: Union[str, Path], passphrase: Optional[str] = None) -> Tuple[bool, str]:
@@ -1321,7 +1819,7 @@ _agm_completions() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-    subcommands="list ls add auth login run switch use select copy cp whoami doctor remove rm env pool sync rename clean prompt completion link unlink links config usage export import"
+    subcommands="list ls add auth login run switch use select copy cp whoami doctor remove rm env pool sync rename clean prompt completion link unlink links config usage quota export import"
 
     if [ "$COMP_CWORD" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "$subcommands" -- "$cur") )
@@ -1333,6 +1831,12 @@ _agm_completions() {
             local profiles
             profiles="$(_agm_get_profiles)"
             COMPREPLY=( $(compgen -W "$profiles" -- "$cur") )
+            return 0
+            ;;
+        usage|quota)
+            local profiles
+            profiles="$(_agm_get_profiles)"
+            COMPREPLY=( $(compgen -W "$profiles --json --local --no-quota --cached --verbose --sort" -- "$cur") )
             return 0
             ;;
         link)
@@ -1429,7 +1933,8 @@ _agm() {
         'unlink:Unlink a directory from its profile'
         'links:List all directory account links'
         'config:Configure profile properties'
-        'usage:Display storage and conversation usage'
+        'usage:Display live quota, storage, and conversation usage'
+        'quota:Display live quota, storage, and conversation usage'
         'export:Export all profiles and tokens to backup archive'
         'import:Import profiles and tokens from backup archive'
     )
@@ -1442,6 +1947,12 @@ _agm() {
                 local -a profiles
                 profiles=(${(f)"$(agm list --names 2>/dev/null)"})
                 _describe 'profile' profiles
+                ;;
+            usage|quota)
+                local -a profiles
+                profiles=(${(f)"$(agm list --names 2>/dev/null)"})
+                profiles+=("--json" "--local" "--no-quota" "--cached" "--verbose" "--sort")
+                _describe 'profile or option' profiles
                 ;;
             link)
                 if (( CURRENT == 3 )); then
@@ -1512,11 +2023,12 @@ complete -c agm -n "__fish_use_subcommand" -a link -d "Link a directory to an ac
 complete -c agm -n "__fish_use_subcommand" -a unlink -d "Unlink a directory from its profile"
 complete -c agm -n "__fish_use_subcommand" -a links -d "List all directory account links"
 complete -c agm -n "__fish_use_subcommand" -a config -d "Configure profile properties"
-complete -c agm -n "__fish_use_subcommand" -a usage -d "Display storage and conversation usage"
+complete -c agm -n "__fish_use_subcommand" -a usage -d "Display live quota, storage, and conversation usage"
+complete -c agm -n "__fish_use_subcommand" -a quota -d "Display live quota, storage, and conversation usage"
 complete -c agm -n "__fish_use_subcommand" -a export -d "Export profiles to backup archive"
 complete -c agm -n "__fish_use_subcommand" -a import -d "Import profiles from backup archive"
 
-for cmd in switch select run auth login remove rm env rename copy cp clean config
+for cmd in switch select run auth login remove rm env rename copy cp clean config usage quota
     complete -c agm -n "__fish_seen_subcommand_from $cmd" -a "(__agm_profiles)"
 end
 """

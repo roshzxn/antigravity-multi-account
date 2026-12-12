@@ -4,14 +4,15 @@ Command Line Interface for Antigravity Multi-Account Manager (agm).
 
 import argparse
 import datetime
+import json
 import os
 from pathlib import Path
 import sys
-from typing import List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from agm import core
 from agm.doctor import print_doctor_report, run_doctor_checks
-from agm.models import TokenStatus
+from agm.models import ProfileQuota, QuotaGroup, TokenStatus
 from agm.ui import (
     BOLD,
     CYAN,
@@ -23,12 +24,73 @@ from agm.ui import (
     badge,
     colorize,
     format_bytes,
+    format_local_reset_time,
+    format_quota_cell,
+    format_relative_age,
     is_color_enabled,
     print_banner,
     print_step,
     render_table,
     setup_readline_completion,
 )
+
+
+def _format_last_used(last_used: Optional[str]) -> str:
+    """Format an ISO timestamp into YYYY-MM-DD or 'Never'."""
+    if not last_used:
+        return "Never"
+    try:
+        return last_used.split("T")[0]
+    except Exception:
+        return str(last_used)
+
+
+def _format_quota_error(quota: Optional[ProfileQuota], fallback_status: Optional[TokenStatus] = None) -> str:
+    """Render a compact colored status when live quota is unavailable."""
+    if quota is None:
+        return badge(fallback_status.value) if fallback_status else colorize("—", DIM)
+    if quota.status == "needs_login":
+        return colorize("○ Needs Login", YELLOW)
+    if quota.status == "ineligible":
+        return colorize("✖ Not Eligible", RED)
+    if quota.status == "expired":
+        return colorize("⚠ Expired", RED + BOLD)
+    if quota.status == "timeout":
+        return colorize("⏱ Timeout", YELLOW + BOLD)
+    if quota.status == "missing_binary":
+        return colorize("✖ Missing agy", RED)
+    err = quota.error or "Error"
+    return colorize(f"✖ {err[:24]}", RED)
+
+
+def _extract_group_buckets(grp: QuotaGroup):
+    """Extract (5h_bucket, weekly_bucket) from a QuotaGroup with graceful fallback."""
+    b_5h = grp.get_bucket("5h")
+    b_weekly = grp.get_bucket("weekly")
+    if b_5h is None and b_weekly is None and grp.buckets:
+        b_5h = grp.buckets[0]
+        if len(grp.buckets) > 1:
+            b_weekly = grp.buckets[1]
+    return b_5h, b_weekly
+
+
+def _make_progress_printer(enabled: bool) -> Tuple[Optional[Callable[[int, int, str], None]], Callable[[], None]]:
+    """Create a TTY-safe stderr progress callback and cleanup function."""
+    if not enabled or not sys.stderr.isatty():
+        return None, (lambda: None)
+
+    def on_progress(done: int, total: int, profile_name: str):
+        msg = f"\r{colorize('⠋', CYAN)} Fetching account quota ({done}/{total}): {profile_name}...\033[K"
+        sys.stderr.write(msg)
+        sys.stderr.flush()
+
+    def clear():
+        sys.stderr.write("\r\033[K")
+        sys.stderr.flush()
+
+    sys.stderr.write(f"{colorize('⠋', CYAN)} Fetching live quota across profiles...\033[K")
+    sys.stderr.flush()
+    return on_progress, clear
 
 
 def cmd_list(args: Optional[argparse.Namespace] = None):
@@ -46,10 +108,30 @@ def cmd_list(args: Optional[argparse.Namespace] = None):
         print("Run `agm add <profile_name>` to add your first account.")
         return
 
+    with_usage = bool(args and getattr(args, "usage", False))
+    quotas_by_name: Dict[str, ProfileQuota] = {}
+    if with_usage:
+        on_progress, clear_progress = _make_progress_printer(True)
+        try:
+            report = core.get_all_profiles_usage_details(
+                include_quota=True,
+                on_progress=on_progress,
+            )
+            for entry in report["profiles"]:
+                if entry.get("quota") is not None:
+                    quotas_by_name[entry["profile"]] = entry["quota"]
+        finally:
+            clear_progress()
+
     print_banner()
     print(f"{BOLD}Configured Google Accounts & Profiles:{RESET}\n")
 
     headers = ["ACTIVE", "PROFILE", "GOOGLE ACCOUNT", "STATUS", "LAST USED"]
+    alignments = ["C", "L", "L", "L", "L"]
+    if with_usage:
+        headers.extend(["5H QUOTA", "WEEKLY QUOTA"])
+        alignments.extend(["L", "L"])
+
     rows = []
 
     for p in profiles:
@@ -57,25 +139,28 @@ def cmd_list(args: Optional[argparse.Namespace] = None):
         name_str = colorize(p["name"], CYAN + BOLD) if p["is_active"] else p["name"]
         email_str = p["email"]
         status_badge = badge(p["status"])
+        last_used = _format_last_used(p["last_used"])
 
-        last_used = p["last_used"]
-        if last_used:
-            try:
-                last_used = last_used.split("T")[0]
-            except Exception:
-                pass
-        else:
-            last_used = "Never"
+        row = [active_mark, name_str, email_str, status_badge, last_used]
+        if with_usage:
+            q = quotas_by_name.get(p["name"])
+            if q and q.status == "ok" and q.groups:
+                b_5h, b_weekly = _extract_group_buckets(q.groups[0])
+                c_5h = format_quota_cell(b_5h.remaining_fraction, b_5h.reset_time) if b_5h else colorize("—", DIM)
+                c_wk = format_quota_cell(b_weekly.remaining_fraction, b_weekly.reset_time) if b_weekly else colorize("—", DIM)
+                row.extend([c_5h, c_wk])
+            else:
+                row.extend([_format_quota_error(q), colorize("—", DIM)])
+        rows.append(row)
 
-        rows.append([active_mark, name_str, email_str, status_badge, last_used])
-
-    render_table(headers, rows, alignments=["C", "L", "L", "L", "L"])
+    render_table(headers, rows, alignments=alignments)
 
     print()
     current_env = os.environ.get("AGM_PROFILE")
     if current_env:
         print(colorize(f"Current terminal session pinned to: {current_env}", YELLOW + BOLD))
     print(colorize("Simultaneous execution:  agm run <profile> [agy args...] (or agy @<profile>)", DIM))
+    print(colorize("All accounts usage:      agm usage", DIM))
     print(colorize("Global default switch:   agm switch <profile>", DIM))
     print(colorize("System health check:     agm doctor\n", DIM))
 
@@ -666,37 +751,249 @@ def cmd_config(args: argparse.Namespace):
         print()
 
 
-def cmd_usage(args: argparse.Namespace):
-    """Display storage and conversation usage across all profiles."""
+def _sort_usage_entries(entries: List[Dict[str, Any]], sort_by: str) -> List[Dict[str, Any]]:
+    """Sort unified usage entries according to the requested sort key."""
+    if sort_by == "name":
+        return sorted(entries, key=lambda e: e["profile"].lower())
+    if sort_by == "disk":
+        return sorted(entries, key=lambda e: e["total_bytes"], reverse=True)
+    if sort_by in ("quota", "weekly", "5h"):
+        window = None if sort_by == "quota" else sort_by
+
+        def quota_key(entry: Dict[str, Any]):
+            q: Optional[ProfileQuota] = entry.get("quota")
+            if q is None or q.status != "ok" or not q.groups:
+                return (0, -1.0, -1.0, -1.0, 0)
+            primary = q.min_fraction(window)
+            if primary is None:
+                primary = q.min_fraction(None)
+            if primary is None:
+                return (0, -1.0, -1.0, -1.0, 0)
+            weekly = q.min_fraction("weekly")
+            five_h = q.min_fraction("5h")
+            return (
+                1,
+                primary,
+                weekly if weekly is not None else primary,
+                five_h if five_h is not None else primary,
+                1 if entry.get("is_active") else 0,
+            )
+
+        return sorted(entries, key=quota_key, reverse=True)
+    return entries
+
+
+def _serialize_usage_report(report: Dict[str, Any]) -> Dict[str, Any]:
+    """Convert a usage report dictionary into JSON-serializable primitives."""
+    serialized_profiles = []
+    for entry in report["profiles"]:
+        quota: Optional[ProfileQuota] = entry.get("quota")
+        status_val = entry["status"].value if isinstance(entry["status"], TokenStatus) else str(entry["status"])
+        serialized_profiles.append(
+            {
+                "profile": entry["profile"],
+                "email": entry["email"],
+                "status": status_val,
+                "is_active": entry["is_active"],
+                "created_at": entry["created_at"],
+                "last_used": entry["last_used"],
+                "total_bytes": entry["total_bytes"],
+                "brain_bytes": entry["brain_bytes"],
+                "cache_bytes": entry["cache_bytes"],
+                "conversations": entry["conversations"],
+                "prompts": entry["prompts"],
+                "quota": quota.to_dict() if quota is not None else None,
+            }
+        )
+    return {
+        "profiles": serialized_profiles,
+        "summary": report["summary"],
+    }
+
+
+def _render_verbose_usage_details(entries: List[Dict[str, Any]], include_quota: bool):
+    """Print detailed per-account storage, token, and exact local reset breakdown."""
+    print(f"\n{BOLD}Detailed Account Breakdown:{RESET}\n")
+    for entry in entries:
+        active_tag = colorize(" [ACTIVE]", GREEN + BOLD) if entry["is_active"] else ""
+        print(f"  {colorize(entry['profile'], CYAN + BOLD)} ({entry['email']}){active_tag}")
+        print(
+            f"    Token: {badge(entry['status'].value)}  "
+            f"| Last Used: {_format_last_used(entry.get('last_used'))}  "
+            f"| Conversations: {entry['conversations']}  "
+            f"| Prompts: {entry['prompts']}"
+        )
+        print(
+            f"    Storage: {format_bytes(entry['total_bytes'])} total "
+            f"(Brain: {format_bytes(entry['brain_bytes'])}, "
+            f"Cache/Logs: {format_bytes(entry['cache_bytes'])})"
+        )
+        quota: Optional[ProfileQuota] = entry.get("quota")
+        if include_quota and quota is not None:
+            if quota.status == "ok" and quota.groups:
+                cache_note = ""
+                if quota.from_cache and quota.fetched_at:
+                    cache_note = colorize(f" [cached {format_relative_age(quota.fetched_at)}]", DIM)
+                for grp in quota.groups:
+                    desc = f" — {colorize(grp.description, DIM)}" if grp.description else ""
+                    print(f"    {BOLD}{grp.name}{RESET}{desc}{cache_note}")
+                    for b in grp.buckets:
+                        reset_local = format_local_reset_time(b.reset_time) if b.reset_time else "N/A"
+                        bar_cell = format_quota_cell(b.remaining_fraction, b.reset_time)
+                        print(f"      • {b.name}: {bar_cell}  {colorize('Resets: ' + reset_local, DIM)}")
+            else:
+                print(f"    Quota: {_format_quota_error(quota, entry['status'])}" + (f" ({quota.error})" if quota.error else ""))
+        print()
+
+
+def cmd_usage(args: Optional[argparse.Namespace] = None):
+    """Display unified live quota, storage, and conversation usage across profiles."""
     core.import_existing_account_if_needed()
-    usage_list = core.get_all_profiles_usage()
-    if not usage_list:
-        print(colorize("No profiles configured.", DIM))
+
+    target_profile = getattr(args, "profile", None) if args else None
+    json_out = bool(getattr(args, "json", False)) if args else False
+    local_only = bool(getattr(args, "local", False)) if args else False
+    use_cached = bool(getattr(args, "cached", False)) if args else False
+    cache_ttl = int(getattr(args, "cache_ttl", 300)) if args else 300
+    verbose = bool(getattr(args, "verbose", False)) if args else False
+    sort_by = getattr(args, "sort", "default") if args else "default"
+
+    cfg = core.load_config()
+    configured = cfg.get("profiles", {})
+    if not configured:
+        if json_out:
+            print(json.dumps({"profiles": [], "summary": {"total_profiles": 0}}, indent=2))
+        else:
+            print(colorize("No Antigravity accounts configured yet.", YELLOW))
+            print("Run `agm add <profile_name>` to add your first account.")
         return
 
-    headers = ["Profile", "Account Email", "Token Status", "Disk Space", "Brain Size", "Conversations"]
-    rows = []
-    total_disk = 0
-    total_brain = 0
-    total_convs = 0
+    profile_filter: Optional[List[str]] = None
+    if target_profile:
+        if target_profile not in configured:
+            print(colorize(f"Error: Profile '{target_profile}' does not exist.", RED + BOLD), file=sys.stderr)
+            sys.exit(1)
+        profile_filter = [target_profile]
 
-    for u in usage_list:
-        total_disk += u["total_bytes"]
-        total_brain += u["brain_bytes"]
-        total_convs += u["conversations"]
-        status_str = badge(u["status"].value, GREEN if u["status"] == TokenStatus.ACTIVE else RED)
-        rows.append([
-            colorize(u["profile"], CYAN + BOLD),
-            u["email"],
-            status_str,
-            format_bytes(u["total_bytes"]),
-            format_bytes(u["brain_bytes"]),
-            str(u["conversations"]),
-        ])
+    include_quota = not local_only
+    on_progress, clear_progress = _make_progress_printer(include_quota and not json_out)
+    try:
+        report = core.get_all_profiles_usage_details(
+            profile_names=profile_filter,
+            include_quota=include_quota,
+            use_cache=use_cached,
+            cache_ttl=cache_ttl,
+            on_progress=on_progress,
+        )
+    finally:
+        clear_progress()
 
-    print(colorize("\nAccount Resource & Storage Usage:", BOLD))
-    render_table(headers, rows, ["L", "L", "L", "R", "R", "R"])
-    print(colorize(f"Total: {format_bytes(total_disk)} disk used across {len(usage_list)} profiles ({total_convs} total conversations)\n", DIM))
+    report["profiles"] = _sort_usage_entries(report["profiles"], sort_by)
+
+    if json_out:
+        print(json.dumps(_serialize_usage_report(report), indent=2))
+        return
+
+    entries = report["profiles"]
+    summary = report["summary"]
+
+    print_banner()
+    if include_quota:
+        print(f"{BOLD}All Antigravity Accounts — Unified Quota & Usage:{RESET}\n")
+        headers = ["PROFILE", "GOOGLE ACCOUNT", "MODEL GROUP", "5H REMAINING", "WEEKLY REMAINING", "CONVS", "DISK", "LAST USED"]
+        alignments = ["L", "L", "L", "L", "L", "R", "R", "L"]
+        rows = []
+
+        for entry in entries:
+            p_name = entry["profile"]
+            prof_cell = f"{colorize('●', GREEN + BOLD)} {colorize(p_name, CYAN + BOLD)}" if entry["is_active"] else f"  {p_name}"
+            email_str = entry["email"]
+            convs_str = str(entry["conversations"])
+            disk_str = format_bytes(entry["total_bytes"])
+            last_used_str = _format_last_used(entry.get("last_used"))
+            quota: Optional[ProfileQuota] = entry.get("quota")
+
+            if quota is None or quota.status != "ok":
+                err_cell = _format_quota_error(quota, entry["status"])
+                rows.append([prof_cell, email_str, colorize("—", DIM), err_cell, colorize("—", DIM), convs_str, disk_str, last_used_str])
+                continue
+
+            if not quota.groups:
+                rows.append([prof_cell, email_str, colorize("None", DIM), colorize("No quota data", DIM), colorize("—", DIM), convs_str, disk_str, last_used_str])
+                continue
+
+            for idx, grp in enumerate(quota.groups):
+                b_5h, b_weekly = _extract_group_buckets(grp)
+                cell_5h = format_quota_cell(b_5h.remaining_fraction, b_5h.reset_time) if b_5h else colorize("—", DIM)
+                cell_wk = format_quota_cell(b_weekly.remaining_fraction, b_weekly.reset_time) if b_weekly else colorize("—", DIM)
+                if idx == 0:
+                    rows.append([prof_cell, email_str, grp.name, cell_5h, cell_wk, convs_str, disk_str, last_used_str])
+                else:
+                    rows.append(["", "", grp.name, cell_5h, cell_wk, "", "", ""])
+
+        render_table(headers, rows, alignments=alignments)
+    else:
+        print(f"{BOLD}All Antigravity Accounts — Local Storage & Activity:{RESET}\n")
+        headers = ["PROFILE", "GOOGLE ACCOUNT", "TOKEN STATUS", "CONVS", "PROMPTS", "BRAIN", "CACHE/LOGS", "TOTAL DISK", "LAST USED"]
+        alignments = ["L", "L", "L", "R", "R", "R", "R", "R", "L"]
+        rows = []
+
+        for entry in entries:
+            p_name = entry["profile"]
+            prof_cell = f"{colorize('●', GREEN + BOLD)} {colorize(p_name, CYAN + BOLD)}" if entry["is_active"] else f"  {p_name}"
+            rows.append([
+                prof_cell,
+                entry["email"],
+                badge(entry["status"].value),
+                str(entry["conversations"]),
+                str(entry["prompts"]),
+                format_bytes(entry["brain_bytes"]),
+                format_bytes(entry["cache_bytes"]),
+                format_bytes(entry["total_bytes"]),
+                _format_last_used(entry.get("last_used")),
+            ])
+
+        render_table(headers, rows, alignments=alignments)
+
+    if verbose or target_profile:
+        _render_verbose_usage_details(entries, include_quota=include_quota)
+    else:
+        print()
+
+    # Summary footer
+    print(
+        colorize(
+            f"Summary: {summary['total_profiles']} account(s) | "
+            f"{format_bytes(summary['total_bytes'])} disk "
+            f"({format_bytes(summary['total_brain_bytes'])} brain, {format_bytes(summary['total_cache_bytes'])} cache/logs) | "
+            f"{summary['total_conversations']} conversations | {summary['total_prompts']} prompts",
+            DIM,
+        )
+    )
+
+    if include_quota:
+        cached_ages = [
+            format_relative_age(e["quota"].fetched_at)
+            for e in entries
+            if e.get("quota") and e["quota"].from_cache and e["quota"].fetched_at
+        ]
+        if cached_ages:
+            print(colorize(f"Cached quota snapshot ({cached_ages[0]}). Omit --cached to fetch live values.", DIM))
+
+        rec = summary.get("recommended_profile")
+        if rec:
+            five_str = f"{int(round(rec['min_5h_percent']))}%" if rec.get("min_5h_percent") is not None else "N/A"
+            wk_str = f"{int(round(rec['min_weekly_percent']))}%" if rec.get("min_weekly_percent") is not None else "N/A"
+            switch_hint = "" if rec.get("is_active") else f"  (switch: agm switch {rec['profile']})"
+            print(
+                colorize(
+                    f"★ Best available quota: @{rec['profile']} ({rec['email']}) — 5h: {five_str}, Weekly: {wk_str}{switch_hint}",
+                    GREEN + BOLD,
+                )
+            )
+        elif summary.get("quota_ok_profiles", 0) > 0 and summary.get("rate_limited_profiles", 0) > 0:
+            print(colorize("⚠ All authenticated accounts currently have 0% remaining quota.", YELLOW + BOLD))
+    print()
 
 
 def cmd_export(args: argparse.Namespace):
@@ -768,6 +1065,7 @@ def main():
     # list
     sub_list = subparsers.add_parser("list", aliases=["ls"], help="List all accounts, emails, and statuses")
     sub_list.add_argument("-n", "--names", dest="names_only", action="store_true", help="Print only profile names")
+    sub_list.add_argument("-u", "--usage", dest="usage", action="store_true", help="Include live 5h & weekly quota columns")
     sub_list.set_defaults(func=cmd_list)
 
     # add
@@ -882,8 +1180,24 @@ def main():
     sub_cfg.add_argument("value", nargs="?", default=None, help="Setting value to set")
     sub_cfg.set_defaults(func=cmd_config)
 
-    # usage
-    sub_usage = subparsers.add_parser("usage", help="Display storage, brain, and conversation usage across profiles")
+    # usage / quota
+    sub_usage = subparsers.add_parser(
+        "usage",
+        aliases=["quota"],
+        help="Display unified live quota, storage, and conversation usage across profiles",
+    )
+    sub_usage.add_argument("profile", nargs="?", default=None, help="Optional profile name to inspect in detail")
+    sub_usage.add_argument("--json", action="store_true", help="Output combined usage and quota report as JSON")
+    sub_usage.add_argument("--local", "--no-quota", dest="local", action="store_true", help="Show instant local storage/activity only (skip live quota fetch)")
+    sub_usage.add_argument("--cached", action="store_true", help="Use cached quota results within --cache-ttl seconds when available")
+    sub_usage.add_argument("--cache-ttl", type=int, default=300, help="Cache freshness window in seconds when --cached is used (default: 300)")
+    sub_usage.add_argument("-v", "--verbose", action="store_true", help="Show detailed storage breakdown, descriptions, and exact local reset times")
+    sub_usage.add_argument(
+        "--sort",
+        choices=["default", "quota", "weekly", "5h", "disk", "name"],
+        default="default",
+        help="Sort accounts by default order, remaining quota, weekly/5h limit, disk usage, or name",
+    )
     sub_usage.set_defaults(func=cmd_usage)
 
     # export

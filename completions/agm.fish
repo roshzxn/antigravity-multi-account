@@ -25,10 +25,11 @@ complete -c agm -n "__fish_use_subcommand" -a link -d "Link a directory to an ac
 complete -c agm -n "__fish_use_subcommand" -a unlink -d "Unlink a directory from its profile"
 complete -c agm -n "__fish_use_subcommand" -a links -d "List all directory account links"
 complete -c agm -n "__fish_use_subcommand" -a config -d "Configure profile properties"
-complete -c agm -n "__fish_use_subcommand" -a usage -d "Display storage and conversation usage"
+complete -c agm -n "__fish_use_subcommand" -a usage -d "Display live quota, storage, and conversation usage"
+complete -c agm -n "__fish_use_subcommand" -a quota -d "Display live quota, storage, and conversation usage"
 complete -c agm -n "__fish_use_subcommand" -a export -d "Export profiles to backup archive"
 complete -c agm -n "__fish_use_subcommand" -a import -d "Import profiles from backup archive"
 
-for cmd in switch select run auth login remove rm env rename copy cp clean config
+for cmd in switch select run auth login remove rm env rename copy cp clean config usage quota
     complete -c agm -n "__fish_seen_subcommand_from $cmd" -a "(__agm_profiles)"
 end

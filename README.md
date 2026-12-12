@@ -181,7 +181,8 @@ If you are **already signed in** to your secondary Google account in your regula
 
 | Command | Alias | Description |
 | :--- | :--- | :--- |
-| `agm list` | `agm ls` | Render a rich Unicode table of all accounts, emails, active markers, and status |
+| `agm list [-u]` | `agm ls` | Render a rich Unicode table of all accounts, emails, active markers, status (and `-u` for live quota) |
+| `agm usage [name]` | `agm quota` | Unified live 5-hour/weekly quota, reset countdowns, conversations, prompts, disk stats & best-account recommendation |
 | `agm add <name>` | — | Provision a new profile and launch isolated Google OAuth browser login |
 | `agm auth <name>` | `agm login` | Authenticate or re-login an existing profile with account chooser protection |
 | `agm run [name] [args...]` | — | Run `agy` in profile environment (defaults to active account if name omitted) |
@@ -192,6 +193,26 @@ If you are **already signed in** to your secondary Google account in your regula
 | `agm pool [args...]` | — | Execute prompt with automatic quota failover across configured accounts |
 | `agm env <name>` | — | Output shell export statements for locking a terminal tab (`eval "$(agm env work)"`) |
 | `agm remove <name>` | `agm rm` | Safely delete a profile, its shadow home, and its isolated state |
+
+### Unified Account Usage & Quota (`agm usage`)
+
+Check live 5-hour and weekly quota limits, reset countdowns, local disk/brain size, conversations, and prompt counts across all configured Google accounts in a single concurrent dashboard:
+
+```bash
+# Live quota + local usage across all accounts (fetched concurrently)
+agm usage
+agm quota
+
+# Sort by highest remaining quota and show detailed reset timestamps
+agm usage --sort quota -v
+
+# Instant cached or local-only view
+agm usage --cached
+agm usage --local
+
+# Machine-readable JSON output
+agm usage --json
+```
 
 ---
 

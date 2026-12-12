@@ -3,15 +3,19 @@ Unit tests for core profile and shadow environment management.
 """
 
 import base64
+import datetime
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from agm import core
-from agm.models import TokenStatus
+from agm import core, ui
+from agm.models import ProfileQuota, QuotaBucket, QuotaGroup, TokenStatus, parse_iso_datetime
 
 
 class TestCore(unittest.TestCase):
@@ -274,14 +278,195 @@ class TestCore(unittest.TestCase):
 
     def test_profile_usage_stats(self):
         core.create_profile("usage_prof")
+        prof_dir = core.get_profile_dir("usage_prof")
+        cli_dir = prof_dir / ".gemini" / "antigravity-cli"
+        (cli_dir / "history.jsonl").write_text('{"prompt":"one"}\n{"prompt":"two"}\n', encoding="utf-8")
+        (cli_dir / "log").mkdir(parents=True, exist_ok=True)
+        (cli_dir / "log" / "cli-1.log").write_text("log data", encoding="utf-8")
+        db_path = cli_dir / "conversation_summaries.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY)")
+        conn.execute("INSERT INTO conversation_summaries VALUES ('c1')")
+        conn.execute("INSERT INTO conversation_summaries VALUES ('c2')")
+        conn.commit()
+        conn.close()
+
         u = core.get_profile_usage("usage_prof")
         self.assertEqual(u["profile"], "usage_prof")
         self.assertIn("total_bytes", u)
         self.assertIn("brain_bytes", u)
-        self.assertIn("conversations", u)
+        self.assertIn("cache_bytes", u)
+        self.assertEqual(u["conversations"], 2)
+        self.assertEqual(u["prompts"], 2)
+        self.assertGreater(u["cache_bytes"], 0)
 
         all_u = core.get_all_profiles_usage()
         self.assertTrue(len(all_u) >= 1)
+
+    def test_parse_agy_usage_output_success_and_omitempty(self):
+        sample_payload = {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "description": "Tier info",
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "description": "Gemini 4 Hydrogen",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.084,
+                                    "reset_time": "2026-12-13T15:27:53Z",
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    # remaining_fraction omitted by Go omitempty when 0.0
+                                    "reset_time": "2026-12-11T00:06:10Z",
+                                },
+                            ],
+                        }
+                    ],
+                },
+            },
+        }
+        noisy_stdout = "\x1b[2KFetching...\n" + json.dumps(sample_payload)
+        q = core.parse_agy_usage_output("rosh", noisy_stdout, "", 0)
+        self.assertEqual(q.status, "ok")
+        self.assertEqual(len(q.groups), 1)
+        self.assertEqual(q.groups[0].get_bucket("weekly").remaining_percent, 8.4)
+        self.assertEqual(q.groups[0].get_bucket("5h").remaining_fraction, 0.0)
+        self.assertEqual(q.groups[0].get_bucket("5h").remaining_percent, 0.0)
+
+    def test_parse_agy_usage_output_errors(self):
+        q_login = core.parse_agy_usage_output("p1", "", "Error: Please sign in to view account usage.", 1)
+        self.assertEqual(q_login.status, "needs_login")
+
+        q_inelig = core.parse_agy_usage_output(
+            "p2",
+            "",
+            "Error: Eligibility check failed: Your current account is not eligible for Antigravity.",
+            1,
+        )
+        self.assertEqual(q_inelig.status, "ineligible")
+
+        q_err = core.parse_agy_usage_output("p1", "", "Error: Network unreachable", 1)
+        self.assertEqual(q_err.status, "error")
+        self.assertEqual(q_err.error, "Network unreachable")
+
+    def test_get_profile_quota_shortcuts_and_no_last_used_mutation(self):
+        # Missing token skips subprocess
+        core.create_profile("no_tok")
+        with patch("agm.core.subprocess.run") as mock_run:
+            q_missing = core.get_profile_quota("no_tok")
+            self.assertEqual(q_missing.status, "needs_login")
+            mock_run.assert_not_called()
+
+        # Expired token without refresh skips subprocess
+        exp_dir = core.create_profile("exp_tok")
+        exp_tok_file = exp_dir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        exp_tok_file.write_text(
+            json.dumps({"token": {"access_token": "a", "expiry": "2020-01-01T00:00:00Z"}, "id_token_email": "e@x.com"}),
+            encoding="utf-8",
+        )
+        with patch("agm.core.subprocess.run") as mock_run:
+            q_exp = core.get_profile_quota("exp_tok")
+            self.assertEqual(q_exp.status, "expired")
+            mock_run.assert_not_called()
+
+        # Valid token invokes agy usage --json and preserves last_used=None
+        ok_dir = core.create_profile("ok_tok")
+        ok_tok_file = ok_dir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        ok_tok_file.write_text(
+            json.dumps({"token": {"refresh_token": "r"}, "id_token_email": "ok@x.com"}),
+            encoding="utf-8",
+        )
+        fake_stdout = json.dumps({
+            "status": "SUCCESS",
+            "command": {"data": {"groups": [{"name": "Gemini", "buckets": [{"id": "g-5h", "name": "5h", "window": "5h", "remaining_fraction": 0.9}]}]}},
+        })
+        with patch("agm.core.shutil.which", return_value="/usr/local/bin/agy"):
+            with patch("agm.core.subprocess.run") as mock_run:
+                mock_run.return_value = subprocess.CompletedProcess(["agy", "usage", "--json"], 0, stdout=fake_stdout, stderr="")
+                q_ok = core.get_profile_quota("ok_tok")
+                self.assertEqual(q_ok.status, "ok")
+                self.assertEqual(q_ok.min_fraction("5h"), 0.9)
+                self.assertIsNone(core.load_config()["profiles"]["ok_tok"]["last_used"])
+
+                mock_run.side_effect = subprocess.TimeoutExpired(["agy", "usage", "--json"], 5)
+                q_to = core.get_profile_quota("ok_tok", timeout=5)
+                self.assertEqual(q_to.status, "timeout")
+
+    def test_get_all_profiles_usage_details_cache_and_recommendation(self):
+        with patch.object(core, "DEFAULT_TOKEN_FILE", self.test_dir / "nonexistent_default_token"):
+            for pname, email in [("alpha", "a@test.com"), ("beta", "b@test.com")]:
+                pdir = core.create_profile(pname)
+                tok = pdir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+                tok.write_text(json.dumps({"token": {"refresh_token": "r"}, "id_token_email": email}), encoding="utf-8")
+            core.create_profile("gamma")  # unauthenticated
+            cfg = core.load_config()
+            cfg["active_profile"] = "alpha"
+            core.save_config(cfg)
+
+            def fake_quota(name, timeout=25):
+                if name == "alpha":
+                    return ProfileQuota(
+                        profile="alpha",
+                        status="ok",
+                        fetched_at=core._utc_now_iso(),
+                        groups=[QuotaGroup(name="Gemini Models", buckets=[
+                            QuotaBucket(id="g-5h", name="5h", window="5h", remaining_fraction=0.99),
+                            QuotaBucket(id="g-wk", name="Weekly", window="weekly", remaining_fraction=0.08),
+                        ])],
+                    )
+                if name == "beta":
+                    return ProfileQuota(
+                        profile="beta",
+                        status="ok",
+                        fetched_at=core._utc_now_iso(),
+                        groups=[QuotaGroup(name="Gemini Models", buckets=[
+                            QuotaBucket(id="g-5h", name="5h", window="5h", remaining_fraction=0.95),
+                            QuotaBucket(id="g-wk", name="Weekly", window="weekly", remaining_fraction=0.85),
+                        ])],
+                    )
+                return ProfileQuota(profile=name, status="needs_login", error="No OAuth token")
+
+            with patch("agm.core.get_profile_quota", side_effect=fake_quota) as mock_q:
+                report = core.get_all_profiles_usage_details(include_quota=True)
+                self.assertEqual(report["summary"]["total_profiles"], 3)
+                self.assertEqual(report["summary"]["quota_ok_profiles"], 2)
+                self.assertEqual(report["summary"]["needs_login_profiles"], 1)
+                self.assertEqual(report["summary"]["recommended_profile"]["profile"], "beta")
+                self.assertEqual(mock_q.call_count, 3)
+
+            # Second call with use_cache=True should serve alpha & beta from cache without calling get_profile_quota for them
+            with patch("agm.core.get_profile_quota", side_effect=fake_quota) as mock_q_cached:
+                cached_report = core.get_all_profiles_usage_details(include_quota=True, use_cache=True, cache_ttl=300)
+                alpha_entry = next(e for e in cached_report["profiles"] if e["profile"] == "alpha")
+                self.assertTrue(alpha_entry["quota"].from_cache)
+                # gamma has no token so it didn't get a fetched_at timestamp; only uncached entries re-run
+                self.assertEqual(mock_q_cached.call_count, 1)
+
+    def test_ui_quota_formatting_helpers(self):
+        dt = parse_iso_datetime("2026-12-13T15:27:53.123456789Z")
+        self.assertIsNotNone(dt)
+        self.assertEqual(dt.year, 2026)
+
+        now = datetime.datetime(2026, 12, 11, 0, 0, 0, tzinfo=datetime.timezone.utc)
+        self.assertEqual(ui.format_duration_until("2026-12-13T15:27:53Z", now=now), "2d 15h")
+        self.assertEqual(ui.format_duration_until("2026-12-11T04:58:10Z", now=now), "4h 58m")
+        self.assertEqual(ui.format_duration_until("2026-12-10T23:59:00Z", now=now), "now")
+        self.assertEqual(ui.format_relative_age("2026-12-10T23:55:00Z", now=now), "5m ago")
+
+        with patch("agm.ui.is_color_enabled", return_value=False):
+            cell = ui.format_quota_cell(0.5, width=6)
+            self.assertIn("███░░░", cell)
+            self.assertIn("50%", cell)
 
     def test_export_and_import_profiles(self):
         core.create_profile("exp_prof")
