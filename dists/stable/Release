@@ -1,0 +1,24 @@
+Architectures: all
+Codename: stable
+Components: main
+Date: Sat, 12 Dec 2026 09:28:48 +0000
+Description: APT repository for Antigravity Multi-Account Manager (agm)
+Label: antigravity-manager
+Origin: Antigravity Manager
+Suite: stable
+MD5Sum:
+ 44a9eb5a7cbe849e5929459aba74daac              232 Release
+ 91d02acca59f5b23ec03a448101787cc              992 main/binary-all/Packages
+ 4221112fe7840022d3d9a3a469e1074a              636 main/binary-all/Packages.gz
+SHA1:
+ 330ffc789ba596671d81b9ae642a148d7472bb6a              232 Release
+ 47e0fd9c5ca2a3b67a1f29c863fa795b34407fba              992 main/binary-all/Packages
+ d5c547da1a39823e7e5c359c836cd1685772a7f9              636 main/binary-all/Packages.gz
+SHA256:
+ 185a99c5b0e26bcbc3108014f48f0e280b1bf6089a7df21f8297b99fb7e21af5              232 Release
+ 462c84c07a2b3c7e2b7ef94ec6ddc3a4499619daa403a62f99fe4952b70a0978              992 main/binary-all/Packages
+ fc4f950aeedb16a42539c2f9eaf78b29295f7bddc102f1b2160051c2616c4314              636 main/binary-all/Packages.gz
+SHA512:
+ c08a4de2c57bfd38f7b2ffb585f20363a53a317a185d21c9bd47e6cd006a456994d71a5aeea69cb24bf57ab5196713858b0941e5c4c9f9fd3932f9c7a46363f9              232 Release
+ b49091af0279990471f089ccf88f8b4b783b810ab2163062643bb5d6d53b0b9ec3c50c059c6cbc31be44f0b967d9346e5c02b5413a242405174e3b00da8b7a6a              992 main/binary-all/Packages
+ f4486d42fff1616f90b9b4f7b0b5f875e796f234225bb20041653e314aaf22abe7f84ea316fff44e7eebf5bb70123a13c8fb4d7b7e6b5b38b90f32783744fb32              636 main/binary-all/Packages.gz

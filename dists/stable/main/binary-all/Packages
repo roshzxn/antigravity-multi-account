@@ -1,0 +1,22 @@
+Package: antigravity-manager
+Version: 1.1.0
+Architecture: all
+Maintainer: Arun Roshan <arunroshan1003@gmail.com>
+Installed-Size: 328
+Depends: python3 (>= 3.8)
+Recommends: python3-cryptography, bash-completion
+Filename: pool/main/a/antigravity-manager/antigravity-manager_1.1.0_all.deb
+Size: 47590
+MD5sum: 328f20a2e1da66bba5a3bdbdd9561ce7
+SHA1: 783e63694ea01215528cac2befe17642585e8c20
+SHA256: 9b17848e914083a7050f9d51a609f7125626b299a717096cdb3bf83b03971e45
+Section: utils
+Priority: optional
+Homepage: https://github.com/roshzxn/antigravity-multi-account
+Description: Multi-account session manager and quota dashboard for Antigravity CLI
+ Antigravity Multi-Account Manager (agm) lets you authenticate, monitor,
+ and execute multiple Google accounts simultaneously with the Google
+ Antigravity CLI (agy). Features isolated shadow homes, D-Bus/GNOME Keyring
+ neutralization, unified 5-hour/weekly quota dashboards, directory
+ auto-switching, per-profile Git identities, and encrypted backups.
+
