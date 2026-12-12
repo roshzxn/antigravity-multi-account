@@ -10,8 +10,8 @@ from pathlib import Path
 import sys
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from agm import core
-from agm.doctor import print_doctor_report, run_doctor_checks
+from agm import __version__, core
+from agm.doctor import fix_doctor_issues, print_doctor_report, run_doctor_checks
 from agm.models import ProfileQuota, QuotaGroup, TokenStatus
 from agm.ui import (
     BOLD,
@@ -313,6 +313,13 @@ def cmd_auth(args: argparse.Namespace):
         print(colorize(f"\nAuthentication incomplete. Run `agm auth {name}` to complete login.", YELLOW + BOLD))
 
 
+def _format_quota_summary(five_h: Optional[float], weekly: Optional[float]) -> str:
+    """Format 5h and weekly quota percentages cleanly for status lines."""
+    five_str = f"{int(round(five_h))}%" if five_h is not None else "N/A"
+    wk_str = f"{int(round(weekly))}%" if weekly is not None else "N/A"
+    return f"5h: {five_str}, Weekly: {wk_str}"
+
+
 def cmd_run(args: argparse.Namespace, extra_args: List[str]):
     """Run agy within the specified profile's environment."""
     core.import_existing_account_if_needed()
@@ -327,10 +334,32 @@ def cmd_run(args: argparse.Namespace, extra_args: List[str]):
     if extra_args and extra_args[0] == "agy":
         extra_args = extra_args[1:]
 
-    if not requested_profile:
-        linked = core.resolve_directory_profile(Path.cwd())
-        if linked:
-            print(colorize(f"ℹ Auto-detected directory link for '{Path.cwd().name}': running as @{linked}", CYAN))
+    cfg = core.load_config()
+    profiles = cfg.get("profiles", {})
+
+    if requested_profile == "best" and "best" not in profiles:
+        on_progress, clear_progress = _make_progress_printer(True)
+        try:
+            rec, _ = core.get_best_quota_profile(use_cache=False, on_progress=on_progress)
+        finally:
+            clear_progress()
+        if not rec:
+            print(colorize("Error: No authenticated profile with available quota found.", RED + BOLD), file=sys.stderr)
+            sys.exit(1)
+        requested_profile = rec["profile"]
+        summary_str = _format_quota_summary(rec.get("min_5h_percent"), rec.get("min_weekly_percent"))
+        print(
+            colorize(
+                f"★ Auto-selected best available quota: @{requested_profile} ({rec['email']}) — {summary_str}",
+                GREEN + BOLD,
+            )
+        )
+    elif not requested_profile:
+        env_prof = os.environ.get("AGM_PROFILE")
+        if not (env_prof and env_prof in profiles):
+            linked = core.resolve_directory_profile(Path.cwd())
+            if linked and linked in profiles:
+                print(colorize(f"ℹ Auto-detected directory link for '{Path.cwd().name}': running as @{linked}", CYAN))
 
     target_profile, _, err_msg = core.get_effective_profile(requested_profile)
 
@@ -378,9 +407,28 @@ def cmd_copy(args: argparse.Namespace):
 
 
 def cmd_switch(args: argparse.Namespace):
-    """Switch the system-wide active account, with interactive selection if name is omitted."""
+    """Switch the system-wide active account, with --best or interactive selection."""
     core.import_existing_account_if_needed()
     name = getattr(args, "profile", None)
+    use_best = bool(getattr(args, "best", False))
+    use_cached = bool(getattr(args, "cached", False))
+
+    if use_best:
+        on_progress, clear_progress = _make_progress_printer(True)
+        try:
+            rec, report = core.get_best_quota_profile(use_cache=use_cached, on_progress=on_progress)
+        finally:
+            clear_progress()
+        if report["summary"]["total_profiles"] == 0:
+            print(colorize("No Antigravity accounts configured yet.", YELLOW))
+            print("Run `agm add <profile_name>` to add your first account.")
+            sys.exit(1)
+        if not rec:
+            print(colorize("Error: No authenticated account with remaining quota is currently available.", RED + BOLD))
+            sys.exit(1)
+        name = rec["profile"]
+        summary_str = _format_quota_summary(rec.get("min_5h_percent"), rec.get("min_weekly_percent"))
+        print(colorize(f"★ Best available quota: @{name} ({rec['email']}) — {summary_str}", CYAN + BOLD))
 
     if not name:
         cfg = core.load_config()
@@ -492,6 +540,11 @@ def cmd_env(args: argparse.Namespace):
     profile_dir = core.get_profile_dir(name)
     print(f'export HOME="{profile_dir}"')
     print(f'export AGM_PROFILE="{name}"')
+    print(f'export AGM_REAL_HOME="{core.REAL_HOME}"')
+    real_dbus = core.get_real_dbus_address()
+    if real_dbus:
+        print(f'export AGM_ORIG_DBUS_SESSION_BUS_ADDRESS="{real_dbus}"')
+    print('export DBUS_SESSION_BUS_ADDRESS="unix:path=/dev/null"')
     print(f"# Active Antigravity profile set to: {name}")
 
 
@@ -499,34 +552,59 @@ def cmd_doctor(args: argparse.Namespace):
     """Run diagnostic checks on the Antigravity multi-account environment."""
     core.import_existing_account_if_needed()
     print_banner()
+    if getattr(args, "fix", False):
+        actions = fix_doctor_issues(core)
+        if actions:
+            print(colorize("Applied Environment Repairs:", CYAN + BOLD))
+            for act in actions:
+                print(colorize(f"  ✔ {act}", GREEN))
+            print()
+        else:
+            print(colorize("✔ No auto-repairable issues found.\n", DIM))
     checks = run_doctor_checks(core)
     print_doctor_report(checks)
 
 
 def cmd_pool(args: argparse.Namespace, extra_args: List[str]):
-    """Execute a prompt with automatic failover across configured accounts."""
+    """Execute a prompt with quota-aware automatic failover across configured accounts."""
     core.import_existing_account_if_needed()
     cfg = core.load_config()
-    profiles = list(cfg.get("profiles", {}).keys())
-
-    if not profiles:
+    if not cfg.get("profiles"):
         print(colorize("No profiles available for pooling.", RED + BOLD))
         sys.exit(1)
 
-    active = cfg.get("active_profile", "default")
-    if active in profiles:
-        profiles.remove(active)
-        profiles.insert(0, active)
+    use_quota_ranking = not bool(getattr(args, "no_quota_sort", False))
+    use_cached = bool(getattr(args, "cached", False))
+
+    on_progress, clear_progress = _make_progress_printer(use_quota_ranking)
+    try:
+        candidates = core.get_pool_candidate_profiles(
+            use_cache=use_cached,
+            cache_ttl=120,
+            use_quota_ranking=use_quota_ranking,
+            on_progress=on_progress,
+        )
+    finally:
+        clear_progress()
+
+    if not candidates:
+        print(colorize("No authenticated profiles available for pooling.", RED + BOLD))
+        sys.exit(1)
 
     cmd = ["agy"] + extra_args
     success = False
 
-    for profile_name in profiles:
-        meta = core.inspect_token_file(core.get_profile_dir(profile_name) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token")
-        if meta.status == TokenStatus.MISSING:
-            continue
+    for cand in candidates:
+        profile_name = cand["profile"]
+        email = cand.get("email", "Unknown")
+        quota: Optional[ProfileQuota] = cand.get("quota")
+        quota_hint = ""
+        if quota and quota.status == "ok" and quota.groups:
+            f_5h = quota.min_fraction("5h")
+            f_wk = quota.min_fraction("weekly")
+            quota_hint = f" [{_format_quota_summary(f_5h * 100.0 if f_5h is not None else None, f_wk * 100.0 if f_wk is not None else None)}]"
 
-        print(colorize(f"Attempting execution using account '{profile_name}' ({meta.email})...", CYAN))
+        print(colorize(f"Attempting execution using account '{profile_name}' ({email}){quota_hint}...", CYAN))
         ret = core.run_profile_command(profile_name, cmd, stream_output=True)
         if ret == 0:
             success = True
@@ -635,16 +713,13 @@ def cmd_completion(args: argparse.Namespace):
         success, msg = core.install_shell_completions(getattr(args, "shell", None))
         if success:
             print(colorize(f"✔ {msg}", GREEN + BOLD))
-            print(colorize("⚡ Reload your shell with 'source ~/.bashrc' or restart your terminal.", YELLOW))
+            print(colorize("⚡ Reload your shell (e.g. 'source ~/.bashrc' or restart your terminal).", YELLOW))
         else:
             print(colorize(f"✖ Error: {msg}", RED + BOLD))
             sys.exit(1)
         return
 
-    shell = getattr(args, "shell", "bash")
-    if not shell:
-        shell = "bash"
-    shell = shell.lower()
+    shell = (getattr(args, "shell", None) or "bash").lower()
     if shell == "bash":
         print(core.get_bash_completion_script())
     elif shell == "zsh":
@@ -653,6 +728,22 @@ def cmd_completion(args: argparse.Namespace):
         print(core.get_fish_completion_script())
     else:
         print(f"Unsupported shell: {shell}. Supported: bash, zsh, fish", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_init_shell(args: argparse.Namespace):
+    """Install or print the `agy @profile` shell integration function."""
+    shell_arg = getattr(args, "shell", None)
+    if getattr(args, "print_only", False):
+        print(core.get_shell_wrapper_script((shell_arg or "bash").lower()), end="")
+        return
+
+    success, msg = core.install_shell_integration(shell_arg)
+    if success:
+        print(colorize(f"✔ {msg}", GREEN + BOLD))
+        print(colorize("⚡ Reload your shell (e.g. 'source ~/.bashrc' or restart your terminal).", YELLOW))
+    else:
+        print(colorize(f"✖ Error: {msg}", RED + BOLD))
         sys.exit(1)
 
 
@@ -718,13 +809,24 @@ def cmd_links(args: argparse.Namespace):
 
 
 def cmd_config(args: argparse.Namespace):
-    """View or update profile configuration (e.g. git.name, git.email, description)."""
+    """View, update, or unset profile configuration (e.g. git.name, git.email, description)."""
     core.import_existing_account_if_needed()
     profile = args.profile
     key = getattr(args, "key", None)
     val = getattr(args, "value", None)
+    unset = bool(getattr(args, "unset", False))
 
-    if key and val is not None:
+    if unset:
+        if not key:
+            print(colorize("Error: Specify a setting key to unset (e.g. `agm config work --unset git.email`).", RED + BOLD))
+            sys.exit(1)
+        success, msg = core.unset_profile_config(profile, key)
+        if success:
+            print(colorize(f"✔ {msg}", GREEN + BOLD))
+        else:
+            print(colorize(f"Error: {msg}", RED + BOLD))
+            sys.exit(1)
+    elif key and val is not None:
         success, msg = core.set_profile_config(profile, key, val)
         if success:
             print(colorize(f"✔ {msg}", GREEN + BOLD))
@@ -759,27 +861,7 @@ def _sort_usage_entries(entries: List[Dict[str, Any]], sort_by: str) -> List[Dic
         return sorted(entries, key=lambda e: e["total_bytes"], reverse=True)
     if sort_by in ("quota", "weekly", "5h"):
         window = None if sort_by == "quota" else sort_by
-
-        def quota_key(entry: Dict[str, Any]):
-            q: Optional[ProfileQuota] = entry.get("quota")
-            if q is None or q.status != "ok" or not q.groups:
-                return (0, -1.0, -1.0, -1.0, 0)
-            primary = q.min_fraction(window)
-            if primary is None:
-                primary = q.min_fraction(None)
-            if primary is None:
-                return (0, -1.0, -1.0, -1.0, 0)
-            weekly = q.min_fraction("weekly")
-            five_h = q.min_fraction("5h")
-            return (
-                1,
-                primary,
-                weekly if weekly is not None else primary,
-                five_h if five_h is not None else primary,
-                1 if entry.get("is_active") else 0,
-            )
-
-        return sorted(entries, key=quota_key, reverse=True)
+        return sorted(entries, key=lambda e: core.quota_rank_key(e, window=window), reverse=True)
     return entries
 
 
@@ -1059,6 +1141,7 @@ def main():
         description="Antigravity Multi-Account Manager - Run multiple Google accounts simultaneously.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
 
     subparsers = parser.add_subparsers(dest="subcommand", help="Available subcommands")
 
@@ -1088,12 +1171,16 @@ def main():
     sub_cp.set_defaults(func=cmd_copy)
 
     # switch
-    sub_switch = subparsers.add_parser("switch", aliases=["use"], help="Set the default active account (or select interactively)")
+    sub_switch = subparsers.add_parser("switch", aliases=["use"], help="Set the default active account (or select interactively / --best)")
     sub_switch.add_argument("profile", nargs="?", default=None, help="Profile to set as default (or select interactively)")
+    sub_switch.add_argument("--best", action="store_true", help="Automatically switch to the account with the highest remaining quota")
+    sub_switch.add_argument("--cached", action="store_true", help="Use cached quota snapshot when selecting --best")
     sub_switch.set_defaults(func=cmd_switch)
 
     # select (interactive switch alias)
     sub_select = subparsers.add_parser("select", help="Interactively select and switch active account")
+    sub_select.add_argument("--best", action="store_true", help="Automatically switch to the account with the highest remaining quota")
+    sub_select.add_argument("--cached", action="store_true", help="Use cached quota snapshot when selecting --best")
     sub_select.set_defaults(func=cmd_switch, profile=None)
 
     # auth / login
@@ -1109,6 +1196,7 @@ def main():
 
     # doctor
     sub_doc = subparsers.add_parser("doctor", help="Run diagnostic health checks on Antigravity setup")
+    sub_doc.add_argument("--fix", action="store_true", help="Auto-repair safe state, permission, and stale link issues")
     sub_doc.set_defaults(func=cmd_doctor)
 
     # remove
@@ -1123,7 +1211,9 @@ def main():
     sub_env.set_defaults(func=cmd_env)
 
     # pool
-    sub_pool = subparsers.add_parser("pool", help="Execute with automatic failover across accounts")
+    sub_pool = subparsers.add_parser("pool", help="Execute with quota-aware automatic failover across accounts")
+    sub_pool.add_argument("--cached", action="store_true", help="Use cached quota snapshot for failover ordering")
+    sub_pool.add_argument("--no-quota-sort", action="store_true", help="Skip quota ranking and try active profile first")
     sub_pool.set_defaults(func=cmd_pool)
 
     # sync
@@ -1154,9 +1244,15 @@ def main():
 
     # completion
     sub_comp = subparsers.add_parser("completion", help="Generate or install shell autocompletion script")
-    sub_comp.add_argument("shell", nargs="?", default="bash", choices=["bash", "zsh", "fish"], help="Target shell")
-    sub_comp.add_argument("--install", action="store_true", help="Install completion script directly into ~/.bashrc / ~/.zshrc")
+    sub_comp.add_argument("shell", nargs="?", default=None, choices=["bash", "zsh", "fish"], help="Target shell (default: bash when printing, all detected when --install)")
+    sub_comp.add_argument("--install", action="store_true", help="Install completion script for detected shells (bash, zsh, fish)")
     sub_comp.set_defaults(func=cmd_completion)
+
+    # init-shell
+    sub_init_shell = subparsers.add_parser("init-shell", help="Install or print `agy @profile` shell wrapper and completions")
+    sub_init_shell.add_argument("shell", nargs="?", default=None, choices=["bash", "zsh", "fish"], help="Target shell (default: all detected)")
+    sub_init_shell.add_argument("--print", dest="print_only", action="store_true", help="Print shell wrapper function instead of modifying rc files")
+    sub_init_shell.set_defaults(func=cmd_init_shell)
 
     # link
     sub_link = subparsers.add_parser("link", help="Link a directory to an account profile for auto-switching")
@@ -1178,6 +1274,7 @@ def main():
     sub_cfg.add_argument("profile", help="Target profile")
     sub_cfg.add_argument("key", nargs="?", default=None, help="Setting name (e.g. git.name, git.email, description)")
     sub_cfg.add_argument("value", nargs="?", default=None, help="Setting value to set")
+    sub_cfg.add_argument("--unset", action="store_true", help="Remove a setting and restore its default")
     sub_cfg.set_defaults(func=cmd_config)
 
     # usage / quota

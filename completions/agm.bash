@@ -12,33 +12,71 @@ _agm_completions() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-    subcommands="list ls add auth login run switch use select copy cp whoami doctor remove rm env pool sync rename clean prompt completion link unlink links config usage quota export import"
+    subcommands="list ls add auth login run switch use select copy cp whoami doctor remove rm env pool sync rename clean prompt completion init-shell link unlink links config usage quota export import"
 
     if [ "$COMP_CWORD" -eq 1 ]; then
-        COMPREPLY=( $(compgen -W "$subcommands" -- "$cur") )
+        if [[ "$cur" == -* ]]; then
+            COMPREPLY=( $(compgen -W "--version -V --help -h" -- "$cur") )
+        else
+            COMPREPLY=( $(compgen -W "$subcommands" -- "$cur") )
+        fi
         return 0
     fi
 
-    case "$prev" in
-        switch|use|select|run|auth|login|remove|rm|env|rename|clean|config)
+    case "${COMP_WORDS[1]}" in
+        switch|use|select)
             local profiles
             profiles="$(_agm_get_profiles)"
-            COMPREPLY=( $(compgen -W "$profiles" -- "$cur") )
+            COMPREPLY=( $(compgen -W "$profiles --best --cached" -- "$cur") )
+            return 0
+            ;;
+        run)
+            if [ "$COMP_CWORD" -eq 2 ]; then
+                local profiles
+                profiles="$(_agm_get_profiles)"
+                COMPREPLY=( $(compgen -W "$profiles best" -- "$cur") )
+            fi
+            return 0
+            ;;
+        auth|login|remove|rm|env|rename|clean)
+            if [ "$COMP_CWORD" -eq 2 ]; then
+                local profiles
+                profiles="$(_agm_get_profiles)"
+                COMPREPLY=( $(compgen -W "$profiles" -- "$cur") )
+            fi
+            return 0
+            ;;
+        config)
+            if [ "$COMP_CWORD" -eq 2 ]; then
+                local profiles
+                profiles="$(_agm_get_profiles)"
+                COMPREPLY=( $(compgen -W "$profiles" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "git.name git.email description auto_refresh --unset" -- "$cur") )
+            fi
+            return 0
+            ;;
+        doctor)
+            COMPREPLY=( $(compgen -W "--fix" -- "$cur") )
+            return 0
+            ;;
+        pool)
+            COMPREPLY=( $(compgen -W "--cached --no-quota-sort" -- "$cur") )
             return 0
             ;;
         usage|quota)
             local profiles
             profiles="$(_agm_get_profiles)"
-            COMPREPLY=( $(compgen -W "$profiles --json --local --no-quota --cached --verbose --sort" -- "$cur") )
+            COMPREPLY=( $(compgen -W "$profiles --json --local --no-quota --cached --cache-ttl --verbose --sort" -- "$cur") )
             return 0
             ;;
         link)
             if [ "$COMP_CWORD" -eq 2 ]; then
-                COMPREPLY=( $(compgen -d -- "$cur") )
-            elif [ "$COMP_CWORD" -eq 3 ]; then
                 local profiles
                 profiles="$(_agm_get_profiles)"
-                COMPREPLY=( $(compgen -W "$profiles" -- "$cur") )
+                COMPREPLY=( $(compgen -W "$profiles -d --dir" -- "$cur") )
+            elif [[ "$prev" == "-d" || "$prev" == "--dir" || "$prev" == "--directory" ]]; then
+                COMPREPLY=( $(compgen -d -- "$cur") )
             fi
             return 0
             ;;
@@ -62,6 +100,10 @@ _agm_completions() {
             COMPREPLY=( $(compgen -W "bash zsh fish --install" -- "$cur") )
             return 0
             ;;
+        init-shell)
+            COMPREPLY=( $(compgen -W "bash zsh fish --print" -- "$cur") )
+            return 0
+            ;;
     esac
 }
 complete -F _agm_completions agm 2>/dev/null || true
@@ -75,7 +117,7 @@ _agy_completions() {
     if [[ "$cur" == @* ]]; then
         local prefix="${cur#@}"
         local profiles
-        profiles="$(_agm_get_profiles)"
+        profiles="$(_agm_get_profiles) best"
         local matches=()
         for p in $profiles; do
             if [[ "$p" == "$prefix"* ]]; then
@@ -87,7 +129,7 @@ _agy_completions() {
     elif [[ "$prev" == "--profile" || "$prev" == "-P" ]]; then
         local profiles
         profiles="$(_agm_get_profiles)"
-        COMPREPLY=( $(compgen -W "$profiles" -- "$cur") )
+        COMPREPLY=( $(compgen -W "$profiles best" -- "$cur") )
         return 0
     fi
 }

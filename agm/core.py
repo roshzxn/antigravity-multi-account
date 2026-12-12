@@ -401,7 +401,8 @@ def get_default_authenticated_profile() -> str:
 def get_effective_profile(requested_name: Optional[str] = None):
     """
     Resolve the target profile to use for execution.
-    - If no profile is requested (None or empty), checks directory link or uses the active profile.
+    - If no profile is requested (None or empty), checks $AGM_PROFILE, then directory link,
+      then falls back to the global active profile.
     - If a specific profile is requested, it MUST run under that profile so credentials
       and sessions are never cross-pollinated or silently redirected.
     - If the profile does not exist, returns (None, False, error_message).
@@ -410,15 +411,19 @@ def get_effective_profile(requested_name: Optional[str] = None):
     """
     import_existing_account_if_needed()
     cfg = load_config()
+    profiles = cfg.get("profiles", {})
 
     if not requested_name:
+        env_profile = os.environ.get("AGM_PROFILE")
+        if env_profile and env_profile in profiles:
+            return (env_profile, False, None)
         linked = resolve_directory_profile()
-        if linked and linked in cfg.get("profiles", {}):
+        if linked and linked in profiles:
             return (linked, False, None)
         active = cfg.get("active_profile", "default")
         return (active, False, None)
 
-    if requested_name not in cfg.get("profiles", {}):
+    if requested_name not in profiles:
         return (
             None,
             False,
@@ -571,7 +576,7 @@ def switch_profile(name: str) -> bool:
 
 
 def delete_profile(name: str) -> bool:
-    """Delete a profile and its isolated directory."""
+    """Delete a profile, its isolated directory, links, and cached usage."""
     cfg = load_config()
     if name not in cfg.get("profiles", {}):
         return False
@@ -585,8 +590,20 @@ def delete_profile(name: str) -> bool:
         remaining = list(cfg.get("profiles", {}).keys())
         cfg["active_profile"] = remaining[0] if remaining else "default"
 
+    links = cfg.get("directory_links")
+    if isinstance(links, dict):
+        stale_paths = [path for path, prof in links.items() if prof == name]
+        for path in stale_paths:
+            del links[path]
+
     clear_system_keyring()
     save_config(cfg)
+
+    cache_data = load_usage_cache()
+    if name in cache_data.get("profiles", {}):
+        del cache_data["profiles"][name]
+        save_usage_cache(cache_data)
+
     return True
 
 
@@ -864,7 +881,23 @@ def rename_profile(old_name: str, new_name: str) -> Tuple[bool, str]:
         except Exception:
             pass
 
+    links = cfg.get("directory_links")
+    if isinstance(links, dict):
+        for path, prof in list(links.items()):
+            if prof == old_name:
+                links[path] = new_name
+
     save_config(cfg)
+
+    cache_data = load_usage_cache()
+    cached_profiles = cache_data.get("profiles", {})
+    if old_name in cached_profiles:
+        entry = cached_profiles.pop(old_name)
+        if isinstance(entry, dict):
+            entry["profile"] = new_name
+        cached_profiles[new_name] = entry
+        save_usage_cache(cache_data)
+
     return True, f"Renamed profile '{old_name}' to '{new_name}'."
 
 
@@ -1068,16 +1101,23 @@ def resolve_directory_profile(target_dir: Optional[Union[str, Path]] = None) -> 
     return None
 
 
+_VALID_CONFIG_KEYS = {"git_name", "git_email", "description", "auto_refresh"}
+
+
+def _normalize_config_key(key: str) -> str:
+    """Normalize dotted/dashed profile config keys into canonical snake_case."""
+    return key.lower().replace(".", "_").replace("-", "_")
+
+
 def set_profile_config(profile_name: str, key: str, value: Any) -> Tuple[bool, str]:
     """Set a configuration property for a profile (e.g. git.name, git.email, description)."""
     cfg = load_config()
     if profile_name not in cfg.get("profiles", {}):
         return False, f"Profile '{profile_name}' does not exist."
 
-    norm_key = key.lower().replace(".", "_").replace("-", "_")
-    valid_keys = {"git_name", "git_email", "description", "auto_refresh"}
-    if norm_key not in valid_keys:
-        return False, f"Invalid config key '{key}'. Valid keys: {', '.join(sorted(valid_keys))}"
+    norm_key = _normalize_config_key(key)
+    if norm_key not in _VALID_CONFIG_KEYS:
+        return False, f"Invalid config key '{key}'. Valid keys: {', '.join(sorted(_VALID_CONFIG_KEYS))}"
 
     if norm_key == "auto_refresh":
         if isinstance(value, str):
@@ -1097,6 +1137,31 @@ def set_profile_config(profile_name: str, key: str, value: Any) -> Tuple[bool, s
     return True, f"Updated '{key}' = '{value}' for profile '{profile_name}'."
 
 
+def unset_profile_config(profile_name: str, key: str) -> Tuple[bool, str]:
+    """Remove a configuration property from a profile (restoring defaults such as ~/.gitconfig symlink)."""
+    cfg = load_config()
+    if profile_name not in cfg.get("profiles", {}):
+        return False, f"Profile '{profile_name}' does not exist."
+
+    norm_key = _normalize_config_key(key)
+    if norm_key not in _VALID_CONFIG_KEYS:
+        return False, f"Invalid config key '{key}'. Valid keys: {', '.join(sorted(_VALID_CONFIG_KEYS))}"
+
+    prof_data = cfg["profiles"][profile_name]
+    if norm_key not in prof_data:
+        return True, f"Setting '{key}' was not set on profile '{profile_name}'."
+
+    del prof_data[norm_key]
+    save_config(cfg)
+
+    if norm_key in ("git_name", "git_email"):
+        prof_dir = get_profile_dir(profile_name)
+        if prof_dir.is_dir():
+            setup_shadow_home(prof_dir)
+
+    return True, f"Removed '{key}' from profile '{profile_name}'."
+
+
 def get_profile_config(profile_name: str, key: Optional[str] = None) -> Any:
     """Get configuration dictionary or specific key for a profile."""
     cfg = load_config()
@@ -1105,8 +1170,7 @@ def get_profile_config(profile_name: str, key: Optional[str] = None) -> Any:
     prof_data = cfg["profiles"][profile_name]
     if key is None:
         return dict(prof_data)
-    norm_key = key.lower().replace(".", "_").replace("-", "_")
-    return prof_data.get(norm_key)
+    return prof_data.get(_normalize_config_key(key))
 
 
 def _get_usage_cache_file() -> Path:
@@ -1487,32 +1551,46 @@ def _is_cache_entry_fresh(entry: Dict[str, Any], max_age_seconds: int) -> bool:
     return 0 <= age_seconds <= max_age_seconds
 
 
+def quota_rank_key(entry: Dict[str, Any], window: Optional[str] = None) -> Tuple[int, float, float, float, int]:
+    """
+    Compute a comparable descending sort key for a usage entry's quota headroom.
+    Tuple shape: (has_usable_quota, primary_fraction, weekly_fraction, five_hour_fraction, is_active).
+    """
+    quota: Optional[ProfileQuota] = entry.get("quota")
+    if quota is None or quota.status != "ok" or not quota.groups:
+        return (0, -1.0, -1.0, -1.0, 0)
+
+    primary = quota.min_fraction(window)
+    if primary is None:
+        primary = quota.min_fraction(None)
+    if primary is None:
+        return (0, -1.0, -1.0, -1.0, 0)
+
+    min_weekly = quota.min_fraction("weekly")
+    min_5h = quota.min_fraction("5h")
+    weekly_score = min_weekly if min_weekly is not None else primary
+    five_h_score = min_5h if min_5h is not None else primary
+    usable = 1 if primary > 0.0 else 0
+    active_tie = 1 if entry.get("is_active") else 0
+    return (usable, primary, weekly_score, five_h_score, active_tie)
+
+
 def _select_recommended_profile(entries: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Select the authenticated profile with the highest remaining quota headroom."""
     candidates: List[Tuple[Tuple[int, float, float, float, int], Dict[str, Any], ProfileQuota]] = []
     for entry in entries:
-        quota: Optional[ProfileQuota] = entry.get("quota")
-        if quota is None or quota.status != "ok" or not quota.groups:
+        score = quota_rank_key(entry)
+        if score[0] == 0:
             continue
-        min_all = quota.min_fraction(None)
-        if min_all is None:
-            continue
-        min_weekly = quota.min_fraction("weekly")
-        min_5h = quota.min_fraction("5h")
-        weekly_score = min_weekly if min_weekly is not None else min_all
-        five_h_score = min_5h if min_5h is not None else min_all
-        usable = 1 if min_all > 0.0 else 0
-        active_tie = 1 if entry.get("is_active") else 0
-        score = (usable, min_all, weekly_score, five_h_score, active_tie)
-        candidates.append((score, entry, quota))
+        quota = entry.get("quota")
+        if quota is not None:
+            candidates.append((score, entry, quota))
 
     if not candidates:
         return None
 
     candidates.sort(key=lambda item: item[0], reverse=True)
-    best_score, best_entry, best_quota = candidates[0]
-    if best_score[0] == 0:
-        return None
+    _, best_entry, best_quota = candidates[0]
 
     min_5h = best_quota.min_fraction("5h")
     min_weekly = best_quota.min_fraction("weekly")
@@ -1523,6 +1601,92 @@ def _select_recommended_profile(entries: List[Dict[str, Any]]) -> Optional[Dict[
         "min_5h_percent": round(min_5h * 100.0, 1) if min_5h is not None else None,
         "min_weekly_percent": round(min_weekly * 100.0, 1) if min_weekly is not None else None,
     }
+
+
+def get_best_quota_profile(
+    use_cache: bool = False,
+    cache_ttl: int = 300,
+    on_progress: Optional[Callable[[int, int, str], None]] = None,
+) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    """Evaluate configured profiles and return (recommended_profile_dict, full_usage_report)."""
+    report = get_all_profiles_usage_details(
+        include_quota=True,
+        use_cache=use_cache,
+        cache_ttl=cache_ttl,
+        on_progress=on_progress,
+    )
+    return report["summary"].get("recommended_profile"), report
+
+
+def get_pool_candidate_profiles(
+    use_cache: bool = True,
+    cache_ttl: int = 120,
+    use_quota_ranking: bool = True,
+    on_progress: Optional[Callable[[int, int, str], None]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Build an ordered list of authenticated pool candidate dictionaries.
+    When quota ranking is enabled, usable accounts are ordered by highest remaining quota,
+    unmeasured accounts (errors/timeouts) follow as fallback, and known 0% accounts are skipped
+    unless no other candidates exist.
+    """
+    import_existing_account_if_needed()
+    cfg = load_config()
+    profiles = cfg.get("profiles", {})
+    active = cfg.get("active_profile", "default")
+
+    ordered_names = list(profiles.keys())
+    if active in ordered_names:
+        ordered_names.remove(active)
+        ordered_names.insert(0, active)
+
+    auth_candidates: List[Dict[str, Any]] = []
+    for name in ordered_names:
+        tok = get_profile_dir(name) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        meta = inspect_token_file(tok)
+        if meta.status in (TokenStatus.MISSING, TokenStatus.EXPIRED, TokenStatus.ERROR):
+            continue
+        email = meta.email if meta.email != "Unknown" else profiles.get(name, {}).get("email", "Unknown")
+        auth_candidates.append({
+            "profile": name,
+            "email": email,
+            "is_active": (name == active),
+            "quota": None,
+        })
+
+    if not auth_candidates or not use_quota_ranking:
+        return auth_candidates
+
+    report = get_all_profiles_usage_details(
+        profile_names=[c["profile"] for c in auth_candidates],
+        include_quota=True,
+        use_cache=use_cache,
+        cache_ttl=cache_ttl,
+        on_progress=on_progress,
+    )
+    entries_by_name = {e["profile"]: e for e in report["profiles"]}
+
+    usable: List[Dict[str, Any]] = []
+    unknown: List[Dict[str, Any]] = []
+    exhausted: List[Dict[str, Any]] = []
+
+    for cand in auth_candidates:
+        entry = entries_by_name.get(cand["profile"], cand)
+        q: Optional[ProfileQuota] = entry.get("quota")
+        if q and q.status == "ok" and q.groups:
+            min_all = q.min_fraction(None)
+            if min_all is not None and min_all > 0.0:
+                usable.append(entry)
+            else:
+                exhausted.append(entry)
+        elif q and q.status in ("ineligible", "needs_login", "expired"):
+            continue
+        else:
+            unknown.append(entry)
+
+    usable.sort(key=quota_rank_key, reverse=True)
+    ranked = usable + unknown
+    return ranked if ranked else exhausted
 
 
 def get_all_profiles_usage_details(
@@ -1722,7 +1886,8 @@ def import_profiles(archive_file: Union[str, Path], passphrase: Optional[str] = 
     with open(archive_path, "rb") as f:
         data = f.read()
 
-    if data.startswith(b"AGM_ENC_V1\n"):
+    enc_prefix = b"AGM_ENC_V1\n"
+    if data.startswith(enc_prefix):
         if not passphrase:
             return False, "This backup is encrypted. A passphrase is required."
         try:
@@ -1730,7 +1895,14 @@ def import_profiles(archive_file: Union[str, Path], passphrase: Optional[str] = 
             from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
             from cryptography.hazmat.primitives import hashes
 
-            header, salt, encrypted = data.split(b"\n", 2)
+            # Salt is always 16 raw bytes; slice by fixed offset so 0x0a bytes in salt cannot break parsing
+            salt_start = len(enc_prefix)
+            salt_end = salt_start + 16
+            if len(data) > salt_end + 1 and data[salt_end : salt_end + 1] == b"\n":
+                salt = data[salt_start:salt_end]
+                encrypted = data[salt_end + 1 :]
+            else:
+                _, salt, encrypted = data.split(b"\n", 2)
             kdf = PBKDF2HMAC(
                 algorithm=hashes.SHA256(),
                 length=32,
@@ -1804,271 +1976,204 @@ def get_active_profile_fast() -> str:
     return "default"
 
 
+_COMPLETIONS_DIR = Path(__file__).resolve().parent.parent / "completions"
+
+
+def _load_completion_script(shell: str) -> str:
+    """Load completion script from the repository's completions/ directory."""
+    script_path = _COMPLETIONS_DIR / f"agm.{shell}"
+    if not script_path.is_file():
+        raise FileNotFoundError(f"Completion script not found at {script_path}")
+    return script_path.read_text(encoding="utf-8")
+
+
 def get_bash_completion_script() -> str:
-    return """# agm and agy bash completion
-_agm_get_profiles() {
-    if [ -d "$HOME/.config/agy-accounts/profiles" ]; then
-        command ls -1 "$HOME/.config/agy-accounts/profiles" 2>/dev/null
-    else
-        agm list --names 2>/dev/null || true
-    fi
-}
-
-_agm_completions() {
-    local cur prev subcommands
-    cur="${COMP_WORDS[COMP_CWORD]}"
-    prev="${COMP_WORDS[COMP_CWORD-1]}"
-
-    subcommands="list ls add auth login run switch use select copy cp whoami doctor remove rm env pool sync rename clean prompt completion link unlink links config usage quota export import"
-
-    if [ "$COMP_CWORD" -eq 1 ]; then
-        COMPREPLY=( $(compgen -W "$subcommands" -- "$cur") )
-        return 0
-    fi
-
-    case "$prev" in
-        switch|use|select|run|auth|login|remove|rm|env|rename|clean|config)
-            local profiles
-            profiles="$(_agm_get_profiles)"
-            COMPREPLY=( $(compgen -W "$profiles" -- "$cur") )
-            return 0
-            ;;
-        usage|quota)
-            local profiles
-            profiles="$(_agm_get_profiles)"
-            COMPREPLY=( $(compgen -W "$profiles --json --local --no-quota --cached --verbose --sort" -- "$cur") )
-            return 0
-            ;;
-        link)
-            if [ "$COMP_CWORD" -eq 2 ]; then
-                COMPREPLY=( $(compgen -d -- "$cur") )
-            elif [ "$COMP_CWORD" -eq 3 ]; then
-                local profiles
-                profiles="$(_agm_get_profiles)"
-                COMPREPLY=( $(compgen -W "$profiles" -- "$cur") )
-            fi
-            return 0
-            ;;
-        unlink)
-            COMPREPLY=( $(compgen -d -- "$cur") )
-            return 0
-            ;;
-        copy|cp)
-            local profiles
-            profiles="$(_agm_get_profiles)"
-            COMPREPLY=( $(compgen -W "$profiles" -- "$cur") )
-            return 0
-            ;;
-        sync)
-            local profiles
-            profiles="$(_agm_get_profiles)"
-            COMPREPLY=( $(compgen -W "$profiles --all --dry-run" -- "$cur") )
-            return 0
-            ;;
-        completion)
-            COMPREPLY=( $(compgen -W "bash zsh fish --install" -- "$cur") )
-            return 0
-            ;;
-    esac
-}
-complete -F _agm_completions agm 2>/dev/null || true
-complete -F _agm_completions agy-multi 2>/dev/null || true
-
-_agy_completions() {
-    local cur prev
-    cur="${COMP_WORDS[COMP_CWORD]}"
-    prev="${COMP_WORDS[COMP_CWORD-1]}"
-
-    if [[ "$cur" == @* ]]; then
-        local prefix="${cur#@}"
-        local profiles
-        profiles="$(_agm_get_profiles)"
-        local matches=()
-        for p in $profiles; do
-            if [[ "$p" == "$prefix"* ]]; then
-                matches+=( "@$p" )
-            fi
-        done
-        COMPREPLY=( "${matches[@]}" )
-        return 0
-    elif [[ "$prev" == "--profile" || "$prev" == "-P" ]]; then
-        local profiles
-        profiles="$(_agm_get_profiles)"
-        COMPREPLY=( $(compgen -W "$profiles" -- "$cur") )
-        return 0
-    fi
-}
-complete -F _agy_completions agy 2>/dev/null || true
-"""
+    return _load_completion_script("bash")
 
 
 def get_zsh_completion_script() -> str:
-    return """#compdef agm agy agy-multi
-_agm() {
-    local -a subcommands
-    subcommands=(
-        'list:List all accounts, emails, and statuses'
-        'ls:List all accounts, emails, and statuses'
-        'add:Add a new Google account profile'
-        'auth:Authenticate or log into a profile'
-        'login:Authenticate or log into a profile'
-        'run:Run agy within profile environment'
-        'switch:Switch active default account'
-        'use:Switch active default account'
-        'select:Interactively select active account'
-        'copy:Copy credentials between profiles'
-        'cp:Copy credentials between profiles'
-        'whoami:Display current active account'
-        'doctor:Run system diagnostics'
-        'remove:Delete a profile'
-        'rm:Delete a profile'
-        'env:Print shell export statements'
-        'pool:Execute with automatic failover'
-        'sync:Synchronize settings and skills across profiles'
-        'rename:Rename a profile'
-        'clean:Clean cache and stale logs'
-        'prompt:Print active profile for shell prompts'
-        'completion:Generate shell autocompletion script'
-        'link:Link a directory to an account profile'
-        'unlink:Unlink a directory from its profile'
-        'links:List all directory account links'
-        'config:Configure profile properties'
-        'usage:Display live quota, storage, and conversation usage'
-        'quota:Display live quota, storage, and conversation usage'
-        'export:Export all profiles and tokens to backup archive'
-        'import:Import profiles and tokens from backup archive'
-    )
-
-    if (( CURRENT == 2 )); then
-        _describe 'command' subcommands
-    else
-        case "$words[2]" in
-            switch|use|select|run|auth|login|remove|rm|env|rename|copy|cp|clean|config)
-                local -a profiles
-                profiles=(${(f)"$(agm list --names 2>/dev/null)"})
-                _describe 'profile' profiles
-                ;;
-            usage|quota)
-                local -a profiles
-                profiles=(${(f)"$(agm list --names 2>/dev/null)"})
-                profiles+=("--json" "--local" "--no-quota" "--cached" "--verbose" "--sort")
-                _describe 'profile or option' profiles
-                ;;
-            link)
-                if (( CURRENT == 3 )); then
-                    _files -/
-                elif (( CURRENT == 4 )); then
-                    local -a profiles
-                    profiles=(${(f)"$(agm list --names 2>/dev/null)"})
-                    _describe 'profile' profiles
-                fi
-                ;;
-            unlink)
-                _files -/
-                ;;
-            sync)
-                local -a profiles
-                profiles=(${(f)"$(agm list --names 2>/dev/null)"})
-                profiles+=("--all" "--dry-run")
-                _describe 'profile or option' profiles
-                ;;
-            completion)
-                _values 'shell' bash zsh fish
-                ;;
-        esac
-    fi
-}
-
-_agy() {
-    if [[ "$words[CURRENT]" == @* ]]; then
-        local -a profiles at_profiles
-        profiles=(${(f)"$(agm list --names 2>/dev/null)"})
-        for p in $profiles; do
-            at_profiles+=("@$p")
-        done
-        _describe 'profile' at_profiles
-    fi
-}
-
-compdef _agm agm agy-multi
-compdef _agy agy
-"""
+    return _load_completion_script("zsh")
 
 
 def get_fish_completion_script() -> str:
-    return """# fish completion for agm and agy
-function __agm_profiles
-    agm list --names 2>/dev/null
-end
+    return _load_completion_script("fish")
 
-complete -c agm -f
-complete -c agm -n "__fish_use_subcommand" -a list -d "List all accounts, emails, and statuses"
-complete -c agm -n "__fish_use_subcommand" -a add -d "Add a new Google account profile"
-complete -c agm -n "__fish_use_subcommand" -a auth -d "Authenticate or log into a profile"
-complete -c agm -n "__fish_use_subcommand" -a run -d "Run agy within profile environment"
-complete -c agm -n "__fish_use_subcommand" -a switch -d "Switch active default account"
-complete -c agm -n "__fish_use_subcommand" -a select -d "Interactively select active account"
-complete -c agm -n "__fish_use_subcommand" -a copy -d "Copy credentials between profiles"
-complete -c agm -n "__fish_use_subcommand" -a whoami -d "Display current active account"
-complete -c agm -n "__fish_use_subcommand" -a doctor -d "Run system diagnostics"
-complete -c agm -n "__fish_use_subcommand" -a remove -d "Delete a profile"
-complete -c agm -n "__fish_use_subcommand" -a env -d "Print shell export statements"
-complete -c agm -n "__fish_use_subcommand" -a pool -d "Execute with automatic failover"
-complete -c agm -n "__fish_use_subcommand" -a sync -d "Synchronize settings across profiles"
-complete -c agm -n "__fish_use_subcommand" -a rename -d "Rename a profile"
-complete -c agm -n "__fish_use_subcommand" -a clean -d "Clean cache and stale logs"
-complete -c agm -n "__fish_use_subcommand" -a prompt -d "Print active profile for shell prompt"
-complete -c agm -n "__fish_use_subcommand" -a completion -d "Generate shell completion script"
-complete -c agm -n "__fish_use_subcommand" -a link -d "Link a directory to an account profile"
-complete -c agm -n "__fish_use_subcommand" -a unlink -d "Unlink a directory from its profile"
-complete -c agm -n "__fish_use_subcommand" -a links -d "List all directory account links"
-complete -c agm -n "__fish_use_subcommand" -a config -d "Configure profile properties"
-complete -c agm -n "__fish_use_subcommand" -a usage -d "Display live quota, storage, and conversation usage"
-complete -c agm -n "__fish_use_subcommand" -a quota -d "Display live quota, storage, and conversation usage"
-complete -c agm -n "__fish_use_subcommand" -a export -d "Export profiles to backup archive"
-complete -c agm -n "__fish_use_subcommand" -a import -d "Import profiles from backup archive"
 
-for cmd in switch select run auth login remove rm env rename copy cp clean config usage quota
-    complete -c agm -n "__fish_seen_subcommand_from $cmd" -a "(__agm_profiles)"
+def get_shell_wrapper_script(shell: str = "bash") -> str:
+    """Return the shell wrapper function (`agy @profile`) for bash/zsh/posix or fish."""
+    if shell == "fish":
+        return """function agy --description "Run Antigravity CLI with agm multi-account routing"
+    if test (count $argv) -ge 1
+        switch $argv[1]
+            case '@*'
+                set -l prof (string sub -s 2 -- $argv[1])
+                agm run $prof $argv[2..-1]
+                return $status
+            case --profile -P
+                if test (count $argv) -ge 2
+                    agm run $argv[2] $argv[3..-1]
+                    return $status
+                end
+        end
+    end
+    agm run $argv
 end
+"""
+    return """agy() {
+    case "${1:-}" in
+        @*)
+            _agm_prof="${1#@}"
+            shift
+            agm run "$_agm_prof" "$@"
+            ;;
+        --profile|-P)
+            _agm_prof="${2:-}"
+            if [ "$#" -ge 2 ]; then
+                shift 2
+            else
+                shift "$#"
+            fi
+            agm run "$_agm_prof" "$@"
+            ;;
+        *)
+            agm run "$@"
+            ;;
+    esac
+}
 """
 
 
+def _upsert_rc_block(
+    rc_path: Path,
+    marker_start: str,
+    marker_end: str,
+    body: str,
+    extra_patterns: Tuple[str, ...] = (),
+) -> None:
+    """Replace any existing marked/legacy block in rc_path and append a fresh marked block."""
+    content = rc_path.read_text(encoding="utf-8")
+    patterns = (rf"\n?{re.escape(marker_start)}.*?{re.escape(marker_end)}\n?",) + extra_patterns
+    for pat in patterns:
+        content = re.sub(pat, "", content, flags=re.DOTALL)
+    if content and not content.endswith("\n"):
+        content += "\n"
+    content += f"\n{marker_start}\n{body.strip()}\n{marker_end}\n"
+    rc_path.write_text(content, encoding="utf-8")
+
+
 def install_shell_completions(target_shell: Optional[str] = None) -> Tuple[bool, str]:
-    """Install shell completion hooks into ~/.bashrc and/or ~/.zshrc."""
+    """Install shell completion hooks for bash (~/.bashrc), zsh (~/.zshrc), and/or fish."""
     real_home = REAL_HOME
     installed_files = []
 
     bash_rc = real_home / ".bashrc"
     zsh_rc = real_home / ".zshrc"
+    custom_zsh_comp = real_home / ".local" / "share" / "zsh" / "agm-completion.zsh"
+    fish_dir = real_home / ".config" / "fish"
+    fish_comp_file = fish_dir / "completions" / "agm.fish"
 
-    bash_script = get_bash_completion_script()
-    zsh_script = get_zsh_completion_script()
-
-    targets = []
+    rc_targets = []
     if target_shell in ("bash", None) and bash_rc.exists():
-        targets.append((bash_rc, bash_script, "bash"))
+        rc_targets.append((bash_rc, get_bash_completion_script()))
+    update_custom_zsh = False
     if target_shell in ("zsh", None) and zsh_rc.exists():
-        targets.append((zsh_rc, zsh_script, "zsh"))
+        try:
+            zsh_text = zsh_rc.read_text(encoding="utf-8")
+        except Exception:
+            zsh_text = ""
+        if custom_zsh_comp.is_file() and "agm-completion.zsh" in zsh_text:
+            update_custom_zsh = True
+        else:
+            rc_targets.append((zsh_rc, get_zsh_completion_script()))
 
-    if not targets:
-        return False, "No supported shell configuration file (~/.bashrc or ~/.zshrc) found."
+    install_fish = (target_shell == "fish") or (target_shell is None and fish_dir.is_dir())
+
+    if not rc_targets and not update_custom_zsh and not install_fish:
+        return False, "No supported shell configuration (~/.bashrc, ~/.zshrc, or ~/.config/fish) found."
 
     marker_start = "# Antigravity Multi-Account Completion"
     marker_end = "# End Antigravity Multi-Account Completion"
+    legacy_pats = (
+        rf"\n?{re.escape(marker_start)}.*?complete -F _agy_completions agy[^\n]*\n?",
+        rf"\n?{re.escape(marker_start)}.*?compdef _agy agy[^\n]*\n?",
+    )
 
-    for rc_path, script, _ in targets:
+    for rc_path, script in rc_targets:
         try:
-            content = rc_path.read_text(encoding="utf-8")
-            pattern = re.compile(rf"{re.escape(marker_start)}.*?{re.escape(marker_end)}\n?", re.DOTALL)
-            content = pattern.sub("", content)
-            block = f"\n{marker_start}\n{script.strip()}\n{marker_end}\n"
-            content += block
-            rc_path.write_text(content, encoding="utf-8")
+            _upsert_rc_block(rc_path, marker_start, marker_end, script, extra_patterns=legacy_pats)
             installed_files.append(str(rc_path.name))
         except Exception as e:
             return False, f"Failed to update {rc_path}: {e}"
 
+    if update_custom_zsh:
+        try:
+            custom_zsh_comp.write_text(get_zsh_completion_script(), encoding="utf-8")
+            installed_files.append("agm-completion.zsh")
+        except Exception as e:
+            return False, f"Failed to update {custom_zsh_comp}: {e}"
+
+    if install_fish:
+        try:
+            fish_comp_file.parent.mkdir(parents=True, exist_ok=True)
+            fish_comp_file.write_text(get_fish_completion_script(), encoding="utf-8")
+            installed_files.append("fish/completions/agm.fish")
+        except Exception as e:
+            return False, f"Failed to write {fish_comp_file}: {e}"
+
     return True, f"Installed autocompletion in: {', '.join(installed_files)}"
+
+
+def install_shell_integration(target_shell: Optional[str] = None) -> Tuple[bool, str]:
+    """Install `agy @profile` shell wrapper and completions into the user's shell configs."""
+    real_home = REAL_HOME
+    updated = []
+
+    shared_env = real_home / ".config" / "shell" / "env.sh"
+    shared_has_agy = False
+    if shared_env.is_file():
+        try:
+            shared_has_agy = "agy()" in shared_env.read_text(encoding="utf-8")
+        except Exception:
+            pass
+
+    marker_start = "# Antigravity Multi-Account Integration"
+    marker_end = "# End Antigravity Multi-Account Integration"
+    legacy_pats = (
+        rf"\n?{re.escape(marker_start)}.*?complete -F _agy_completions agy[^\n]*\n?",
+        rf"\n?{re.escape(marker_start)}.*?\n\}}\n?",
+    )
+    wrapper_posix = get_shell_wrapper_script("bash")
+
+    if not shared_has_agy:
+        for shell_name, rc_path in [("bash", real_home / ".bashrc"), ("zsh", real_home / ".zshrc")]:
+            if target_shell in (shell_name, None) and rc_path.exists():
+                try:
+                    _upsert_rc_block(rc_path, marker_start, marker_end, wrapper_posix, extra_patterns=legacy_pats)
+                    updated.append(rc_path.name)
+                except Exception as e:
+                    return False, f"Failed to update {rc_path}: {e}"
+    elif target_shell in ("bash", "zsh", None):
+        updated.append("~/.config/shell/env.sh (already configured)")
+
+    fish_dir = real_home / ".config" / "fish"
+    if (target_shell == "fish") or (target_shell is None and fish_dir.is_dir()):
+        fish_fn = fish_dir / "functions" / "agy.fish"
+        try:
+            fish_fn.parent.mkdir(parents=True, exist_ok=True)
+            fish_fn.write_text(get_shell_wrapper_script("fish"), encoding="utf-8")
+            updated.append("fish/functions/agy.fish")
+        except Exception as e:
+            return False, f"Failed to write {fish_fn}: {e}"
+
+    comp_ok, comp_msg = install_shell_completions(target_shell)
+    if not updated and not comp_ok:
+        return False, "No supported shell configuration (~/.bashrc, ~/.zshrc, or ~/.config/fish) found."
+
+    parts = []
+    if updated:
+        parts.append(f"wrapper in {', '.join(updated)}")
+    if comp_ok:
+        parts.append(comp_msg.lower())
+    return True, "Configured shell integration: " + "; ".join(parts)
 
 

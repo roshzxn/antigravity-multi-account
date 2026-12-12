@@ -8,6 +8,7 @@ import re
 import sys
 from typing import Any, List, Optional
 
+from agm import __version__
 from agm.models import parse_iso_datetime
 
 # ANSI Color Codes
@@ -91,7 +92,7 @@ def print_banner():
 {CYAN + BOLD}   ___    ____  __  ___
   / _ |  / ___//  |/  /
  / __ | / (_ // /|_/ / 
-/_/ |_| \___//_/  /_/  {RESET}{DIM}Antigravity Multi-Account Manager v1.1.0{RESET}
+/_/ |_| \___//_/  /_/  {RESET}{DIM}Antigravity Multi-Account Manager v{__version__}{RESET}
 {DIM}Simultaneous sessions, zero token collisions, automatic pooling.{RESET}
 """
     print(banner)

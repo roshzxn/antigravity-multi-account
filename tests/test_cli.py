@@ -245,6 +245,118 @@ class TestCLI(unittest.TestCase):
                 self.assertIn("75%", out)
                 self.assertIn("60%", out)
 
+    def test_cli_version(self):
+        with patch.object(sys, "argv", ["agm", "--version"]):
+            with patch("sys.stdout", new=io.StringIO()) as fake_out:
+                with self.assertRaises(SystemExit) as cm:
+                    cli.main()
+                self.assertEqual(cm.exception.code, 0)
+                self.assertIn("agm ", fake_out.getvalue())
+
+    def test_cli_env_includes_dbus_isolation(self):
+        core.create_profile("tab_prof")
+        args = cli.argparse.Namespace(profile="tab_prof")
+        with patch("sys.stdout", new=io.StringIO()) as fake_out:
+            cli.cmd_env(args)
+            out = fake_out.getvalue()
+            self.assertIn('export AGM_PROFILE="tab_prof"', out)
+            self.assertIn('export AGM_REAL_HOME="', out)
+            self.assertIn('export DBUS_SESSION_BUS_ADDRESS="unix:path=/dev/null"', out)
+
+    def test_cli_switch_best(self):
+        self._create_authed_profile("low_acct", "low@test.com")
+        self._create_authed_profile("high_acct", "high@test.com")
+        core.switch_profile("low_acct")
+
+        def fake_quota(name, timeout=25):
+            frac = 0.9 if name == "high_acct" else 0.1
+            return ProfileQuota(
+                profile=name,
+                status="ok",
+                groups=[QuotaGroup(name="G", buckets=[
+                    QuotaBucket(id="5h", name="5h", window="5h", remaining_fraction=frac),
+                    QuotaBucket(id="wk", name="wk", window="weekly", remaining_fraction=frac),
+                ])],
+            )
+
+        args = cli.argparse.Namespace(profile=None, best=True, cached=False)
+        with patch("agm.core.get_profile_quota", side_effect=fake_quota):
+            with patch("sys.stdout", new=io.StringIO()) as fake_out:
+                cli.cmd_switch(args)
+                self.assertIn("high_acct", fake_out.getvalue())
+        self.assertEqual(core.load_config()["active_profile"], "high_acct")
+
+    def test_cli_run_best_alias(self):
+        self._create_authed_profile("low_acct", "low@test.com")
+        self._create_authed_profile("high_acct", "high@test.com")
+
+        def fake_quota(name, timeout=25):
+            frac = 0.85 if name == "high_acct" else 0.15
+            return ProfileQuota(
+                profile=name,
+                status="ok",
+                groups=[QuotaGroup(name="G", buckets=[QuotaBucket(id="wk", name="wk", window="weekly", remaining_fraction=frac)])],
+            )
+
+        args = cli.argparse.Namespace(profile="best")
+        with patch("agm.core.get_profile_quota", side_effect=fake_quota):
+            with patch("agm.core.run_profile_command", return_value=0) as mock_run:
+                with patch("sys.stdout", new=io.StringIO()):
+                    with self.assertRaises(SystemExit) as cm:
+                        cli.cmd_run(args, ["-p", "hello"])
+                    self.assertEqual(cm.exception.code, 0)
+                    mock_run.assert_called_once_with("high_acct", ["agy", "-p", "hello"], stream_output=True, use_interceptor=True)
+
+    def test_cli_pool_quota_aware_failover(self):
+        self._create_authed_profile("empty_q", "empty@test.com")
+        self._create_authed_profile("full_q", "full@test.com")
+        core.switch_profile("empty_q")
+
+        def fake_quota(name, timeout=25):
+            frac = 0.95 if name == "full_q" else 0.0
+            return ProfileQuota(
+                profile=name,
+                status="ok",
+                groups=[QuotaGroup(name="G", buckets=[QuotaBucket(id="wk", name="wk", window="weekly", remaining_fraction=frac)])],
+            )
+
+        args = cli.argparse.Namespace(cached=False, no_quota_sort=False)
+        with patch("agm.core.get_profile_quota", side_effect=fake_quota):
+            with patch("agm.core.run_profile_command", return_value=0) as mock_run:
+                with patch("sys.stdout", new=io.StringIO()):
+                    cli.cmd_pool(args, ["-p", "task"])
+                mock_run.assert_called_once_with("full_q", ["agy", "-p", "task"], stream_output=True)
+
+    def test_cli_config_unset(self):
+        core.create_profile("cfg_cli")
+        core.set_profile_config("cfg_cli", "git.email", "a@b.com")
+        args = cli.argparse.Namespace(profile="cfg_cli", key="git.email", value=None, unset=True)
+        with patch("sys.stdout", new=io.StringIO()) as fake_out:
+            cli.cmd_config(args)
+            self.assertIn("Removed", fake_out.getvalue())
+        self.assertIsNone(core.get_profile_config("cfg_cli", "git.email"))
+
+    def test_cli_completion_install_all_detected(self):
+        with patch.object(sys, "argv", ["agm", "completion", "--install"]):
+            with patch("agm.core.install_shell_completions", return_value=(True, "ok")) as mock_install:
+                with patch("sys.stdout", new=io.StringIO()):
+                    cli.main()
+                mock_install.assert_called_once_with(None)
+
+    def test_cli_init_shell_print_and_install(self):
+        args_print = cli.argparse.Namespace(shell="bash", print_only=True)
+        with patch("sys.stdout", new=io.StringIO()) as fake_out:
+            cli.cmd_init_shell(args_print)
+            self.assertIn("agy()", fake_out.getvalue())
+            self.assertIn("agm run", fake_out.getvalue())
+
+        args_inst = cli.argparse.Namespace(shell=None, print_only=False)
+        with patch("agm.core.install_shell_integration", return_value=(True, "Configured ok")) as mock_init:
+            with patch("sys.stdout", new=io.StringIO()) as fake_out:
+                cli.cmd_init_shell(args_inst)
+                self.assertIn("Configured ok", fake_out.getvalue())
+                mock_init.assert_called_once_with(None)
+
 
 if __name__ == "__main__":
     unittest.main()

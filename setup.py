@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 from setuptools import setup, find_packages
 
+from agm import __version__
+
 setup(
     name="antigravity-manager",
-    version="1.0.0",
+    version=__version__,
     packages=find_packages(),
     entry_points={
         "console_scripts": [

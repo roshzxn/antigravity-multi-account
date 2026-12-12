@@ -5,8 +5,8 @@ System diagnostics and environment health checker for Antigravity Multi-Account 
 from pathlib import Path
 import os
 import shutil
-import sys
-from typing import List
+import stat
+from typing import List, Tuple
 
 from agm.models import HealthCheckItem
 from agm.ui import BOLD, GREEN, RED, RESET, YELLOW, DIM, colorize, render_table
@@ -73,23 +73,49 @@ def run_doctor_checks(core_module) -> List[HealthCheckItem]:
         )
     )
 
-    # 5. Shell Integration in .bashrc
-    bashrc = real_home / ".bashrc"
-    has_integration = False
-    if bashrc.exists():
-        try:
-            with open(bashrc, "r", encoding="utf-8") as f:
-                content = f.read()
-                has_integration = "agy()" in content and "agm run" in content
-        except Exception:
-            pass
+    # 5. Shell Integration across Bash, Zsh, Fish, shared shell env, and system profile.d
+    configured_shells = []
+    for label, rc_path in [
+        ("Bash (~/.bashrc)", real_home / ".bashrc"),
+        ("Zsh (~/.zshrc)", real_home / ".zshrc"),
+        ("Shared Shell (~/.config/shell/env.sh)", real_home / ".config" / "shell" / "env.sh"),
+        ("Shell Aliases (~/.config/shell/aliases.sh)", real_home / ".config" / "shell" / "aliases.sh"),
+        ("Bash Aliases (~/.bash_aliases)", real_home / ".bash_aliases"),
+        ("System Profile (/etc/profile.d/antigravity-manager.sh)", Path("/etc/profile.d/antigravity-manager.sh")),
+    ]:
+        if rc_path.exists():
+            try:
+                content = rc_path.read_text(encoding="utf-8")
+                if "agy()" in content and "agm run" in content:
+                    configured_shells.append(label)
+            except Exception:
+                pass
 
+    fish_candidates = [
+        real_home / ".config" / "fish" / "config.fish",
+        real_home / ".config" / "fish" / "functions" / "agy.fish",
+    ]
+    for fish_path in fish_candidates:
+        if fish_path.exists():
+            try:
+                content = fish_path.read_text(encoding="utf-8")
+                if "function agy" in content and "agm run" in content:
+                    configured_shells.append("Fish")
+                    break
+            except Exception:
+                pass
+
+    has_integration = len(configured_shells) > 0
     checks.append(
         HealthCheckItem(
             name="Shell Integration (`agy @profile`)",
             passed=has_integration,
             status="Enabled" if has_integration else "Not Configured",
-            details="Bash function configured in ~/.bashrc" if has_integration else "Add `agy()` function to ~/.bashrc",
+            details=(
+                f"Configured in {', '.join(configured_shells)}"
+                if has_integration
+                else "Run `agm init-shell` or `./install.sh` to configure `agy()` wrapper"
+            ),
         )
     )
 
@@ -166,6 +192,65 @@ def run_doctor_checks(core_module) -> List[HealthCheckItem]:
         )
 
     return checks
+
+
+def fix_doctor_issues(core_module) -> List[str]:
+    """Repair safe, deterministic environment state issues and return descriptions of actions taken."""
+    actions: List[str] = []
+    core_module.ensure_base_dirs()
+    cfg = core_module.load_config()
+    profiles = cfg.get("profiles", {})
+
+    # 1. Repair active profile pointer and sync active file
+    active = cfg.get("active_profile", "default")
+    if profiles and active not in profiles:
+        new_active = "default" if "default" in profiles else next(iter(profiles))
+        cfg["active_profile"] = new_active
+        core_module.save_config(cfg)
+        actions.append(f"Updated invalid active profile '{active}' to '{new_active}'.")
+        active = new_active
+
+    active_file = core_module.ACTIVE_PROFILE_FILE
+    if not active_file.exists() or active_file.read_text(encoding="utf-8").strip() != active:
+        try:
+            active_file.write_text(f"{active}\n", encoding="utf-8")
+            actions.append(f"Synchronized active profile state file at {active_file}.")
+        except OSError:
+            pass
+
+    # 2. Repair shadow home isolation & enforce 0600 token permissions
+    if core_module.PROFILES_DIR.is_dir():
+        for prof_dir in core_module.PROFILES_DIR.iterdir():
+            if not prof_dir.is_dir():
+                continue
+            antigravity_cfg = prof_dir / ".config" / "antigravity"
+            if antigravity_cfg.is_symlink():
+                core_module.repair_profile_isolation(prof_dir)
+                actions.append(f"Replaced symlinked .config/antigravity with isolated directory for '{prof_dir.name}'.")
+
+            tok_file = prof_dir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+            if tok_file.is_file():
+                try:
+                    mode = stat.S_IMODE(tok_file.stat().st_mode)
+                    if mode != 0o600:
+                        os.chmod(tok_file, 0o600)
+                        actions.append(f"Secured token file permissions (0600) for '{prof_dir.name}'.")
+                except OSError:
+                    pass
+
+    # 3. Prune stale directory links (missing profile or missing directory)
+    links = cfg.get("directory_links", {})
+    if isinstance(links, dict) and links:
+        stale: List[Tuple[str, str]] = [
+            (d, p) for d, p in links.items() if p not in profiles or not Path(d).exists()
+        ]
+        if stale:
+            for d, _ in stale:
+                del links[d]
+            core_module.save_config(cfg)
+            actions.append(f"Removed {len(stale)} stale directory link(s).")
+
+    return actions
 
 
 def print_doctor_report(checks: List[HealthCheckItem]):

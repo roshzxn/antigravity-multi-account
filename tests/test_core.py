@@ -217,6 +217,18 @@ class TestCore(unittest.TestCase):
             self.assertIn("# Antigravity Multi-Account Completion", content)
             self.assertIn("_agm_completions", content)
 
+            # Verify legacy markerless block gets replaced cleanly without leaving duplicates
+            bashrc.write_text(
+                "# pre\n# Antigravity Multi-Account Completion\nold_func()\ncomplete -F _agy_completions agy\n# post\n",
+                encoding="utf-8",
+            )
+            success2, _ = core.install_shell_completions("bash")
+            self.assertTrue(success2)
+            content2 = bashrc.read_text(encoding="utf-8")
+            self.assertNotIn("old_func()", content2)
+            self.assertIn("# post", content2)
+            self.assertEqual(content2.count("# Antigravity Multi-Account Completion"), 1)
+
     def test_rename_and_clean_profiles(self):
         core.create_profile("renameme")
         renamed, msg = core.rename_profile("renameme", "renamed_ok")
@@ -484,6 +496,185 @@ class TestCore(unittest.TestCase):
         # Correct passphrase succeeds
         ok_import, ok_msg = core.import_profiles(archive_path, passphrase="secret_password")
         self.assertTrue(ok_import)
+
+    def test_export_import_salt_with_newlines(self):
+        core.create_profile("salt_prof")
+        archive_path = self.test_dir / "newline_salt.agm"
+        with patch("agm.core.os.urandom", return_value=b"\n" * 16):
+            exported, _ = core.export_profiles(archive_path, passphrase="secret_password")
+            self.assertTrue(exported)
+
+        ok_import, msg = core.import_profiles(archive_path, passphrase="secret_password")
+        self.assertTrue(ok_import, msg)
+
+    def test_get_effective_profile_respects_agm_profile_env(self):
+        with patch.object(core, "DEFAULT_TOKEN_FILE", self.test_dir / "nonexistent_default_token"):
+            core.create_profile("default")
+            core.create_profile("pinned")
+            proj_dir = self.test_dir / "linked_proj"
+            proj_dir.mkdir(parents=True, exist_ok=True)
+            core.link_directory(proj_dir, "default")
+
+            with patch.dict(os.environ, {"AGM_PROFILE": "pinned"}, clear=False):
+                with patch("pathlib.Path.cwd", return_value=proj_dir):
+                    target, redirected, err = core.get_effective_profile(None)
+                    self.assertEqual(target, "pinned")
+                    self.assertFalse(redirected)
+                    self.assertIsNone(err)
+
+            with patch.dict(os.environ, {"AGM_PROFILE": "deleted_prof"}, clear=False):
+                with patch("pathlib.Path.cwd", return_value=proj_dir):
+                    target, _, _ = core.get_effective_profile(None)
+                    self.assertEqual(target, "default")
+
+    def test_rename_and_delete_cleanup_links_and_cache(self):
+        core.create_profile("alpha")
+        proj_dir = self.test_dir / "repo_a"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        core.link_directory(proj_dir, "alpha")
+        core.save_usage_cache({"profiles": {"alpha": {"profile": "alpha", "status": "ok"}}})
+
+        ok, _ = core.rename_profile("alpha", "beta")
+        self.assertTrue(ok)
+        self.assertEqual(core.list_directory_links()[str(proj_dir.resolve())], "beta")
+        cache = core.load_usage_cache()["profiles"]
+        self.assertNotIn("alpha", cache)
+        self.assertIn("beta", cache)
+        self.assertEqual(cache["beta"]["profile"], "beta")
+
+        self.assertTrue(core.delete_profile("beta"))
+        self.assertEqual(core.list_directory_links(), {})
+        self.assertNotIn("beta", core.load_usage_cache()["profiles"])
+
+    def test_unset_profile_config_restores_gitconfig_symlink(self):
+        mock_home = self.test_dir / "real_home"
+        mock_home.mkdir(parents=True, exist_ok=True)
+        real_git = mock_home / ".gitconfig"
+        real_git.write_text("[user]\n    name = Real User\n", encoding="utf-8")
+
+        with patch.object(core, "REAL_HOME", mock_home):
+            core.create_profile("cfg_prof")
+            core.set_profile_config("cfg_prof", "git.name", "Work User")
+            core.set_profile_config("cfg_prof", "git.email", "work@co.com")
+            prof_git = core.get_profile_dir("cfg_prof") / ".gitconfig"
+            self.assertFalse(prof_git.is_symlink())
+
+            ok1, _ = core.unset_profile_config("cfg_prof", "git.name")
+            ok2, _ = core.unset_profile_config("cfg_prof", "git.email")
+            self.assertTrue(ok1 and ok2)
+            self.assertIsNone(core.get_profile_config("cfg_prof", "git.name"))
+            self.assertTrue(prof_git.is_symlink())
+
+    def test_pool_candidate_profiles_quota_ranking(self):
+        with patch.object(core, "DEFAULT_TOKEN_FILE", self.test_dir / "nonexistent_default_token"):
+            for pname, email in [
+                ("exhausted", "ex@test.com"),
+                ("low", "low@test.com"),
+                ("high", "high@test.com"),
+                ("unmeasured", "un@test.com"),
+            ]:
+                pdir = core.create_profile(pname)
+                tok = pdir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+                tok.write_text(json.dumps({"token": {"refresh_token": "r"}, "id_token_email": email}), encoding="utf-8")
+
+            def fake_quota(name, timeout=25):
+                if name == "exhausted":
+                    return ProfileQuota(
+                        profile=name,
+                        status="ok",
+                        groups=[QuotaGroup(name="G", buckets=[QuotaBucket(id="w", name="w", window="weekly", remaining_fraction=0.0)])],
+                    )
+                if name == "low":
+                    return ProfileQuota(
+                        profile=name,
+                        status="ok",
+                        groups=[QuotaGroup(name="G", buckets=[QuotaBucket(id="w", name="w", window="weekly", remaining_fraction=0.2)])],
+                    )
+                if name == "high":
+                    return ProfileQuota(
+                        profile=name,
+                        status="ok",
+                        groups=[QuotaGroup(name="G", buckets=[QuotaBucket(id="w", name="w", window="weekly", remaining_fraction=0.9)])],
+                    )
+                return ProfileQuota(profile=name, status="timeout", error="Timed out")
+
+            with patch("agm.core.get_profile_quota", side_effect=fake_quota):
+                candidates = core.get_pool_candidate_profiles(use_cache=False, use_quota_ranking=True)
+                names = [c["profile"] for c in candidates]
+                self.assertEqual(names, ["high", "low", "unmeasured"])
+
+    def test_install_shell_completions_fish(self):
+        mock_home = self.test_dir / "fish_home"
+        mock_home.mkdir(parents=True, exist_ok=True)
+        with patch.object(core, "REAL_HOME", mock_home):
+            success, msg = core.install_shell_completions("fish")
+            self.assertTrue(success, msg)
+            fish_file = mock_home / ".config" / "fish" / "completions" / "agm.fish"
+            self.assertTrue(fish_file.is_file())
+            self.assertIn("complete -c agm", fish_file.read_text(encoding="utf-8"))
+
+    def test_install_shell_integration_bash_zsh_and_shared_env(self):
+        mock_home = self.test_dir / "shell_home"
+        mock_home.mkdir(parents=True, exist_ok=True)
+        bashrc = mock_home / ".bashrc"
+        bashrc.write_text("# user bashrc\n", encoding="utf-8")
+
+        with patch.object(core, "REAL_HOME", mock_home):
+            ok, msg = core.install_shell_integration("bash")
+            self.assertTrue(ok, msg)
+            content = bashrc.read_text(encoding="utf-8")
+            self.assertIn("# Antigravity Multi-Account Integration", content)
+            self.assertIn("agy()", content)
+            self.assertIn("# Antigravity Multi-Account Completion", content)
+
+            # If shared env.sh defines agy(), wrapper is not duplicated in a fresh .zshrc
+            shared_dir = mock_home / ".config" / "shell"
+            shared_dir.mkdir(parents=True, exist_ok=True)
+            (shared_dir / "env.sh").write_text("agy() { agm run \"$@\"; }\n", encoding="utf-8")
+            zshrc = mock_home / ".zshrc"
+            zshrc.write_text("# user zshrc\n", encoding="utf-8")
+            ok_z, _ = core.install_shell_integration("zsh")
+            self.assertTrue(ok_z)
+            z_content = zshrc.read_text(encoding="utf-8")
+            self.assertNotIn("# Antigravity Multi-Account Integration", z_content)
+            self.assertIn("compdef _agm", z_content)
+
+    def test_deb_and_apt_repo_build_scripts(self):
+        if not shutil.which("dpkg-deb") or not shutil.which("dpkg-scanpackages"):
+            self.skipTest("dpkg-deb / dpkg-scanpackages not installed")
+
+        repo_root = Path(__file__).resolve().parent.parent
+        deb_out = self.test_dir / "deb_out"
+        apt_out = self.test_dir / "apt_out"
+
+        build_res = subprocess.run(
+            [str(repo_root / "packaging" / "deb" / "build_deb.sh"), "--out-dir", str(deb_out)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("Built package:", build_res.stdout)
+        debs = list(deb_out.glob("antigravity-manager_*_all.deb"))
+        self.assertEqual(len(debs), 1)
+
+        info = subprocess.run(["dpkg-deb", "-I", str(debs[0])], capture_output=True, text=True, check=True).stdout
+        self.assertIn("Package: antigravity-manager", info)
+        contents = subprocess.run(["dpkg-deb", "-c", str(debs[0])], capture_output=True, text=True, check=True).stdout
+        self.assertIn("./usr/bin/agm", contents)
+        self.assertIn("./usr/share/antigravity-manager/completions/agm.bash", contents)
+        self.assertIn("./etc/profile.d/antigravity-manager.sh", contents)
+
+        subprocess.run(
+            [str(repo_root / "packaging" / "deb" / "build_apt_repo.sh"), "--deb-dir", str(deb_out), "--repo-dir", str(apt_out)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertTrue((apt_out / "dists" / "stable" / "main" / "binary-all" / "Packages.gz").is_file())
+        release_text = (apt_out / "dists" / "stable" / "Release").read_text(encoding="utf-8")
+        self.assertIn("SHA256:", release_text)
+        self.assertIn("Packages.gz", release_text)
+        self.assertTrue((apt_out / "index.html").is_file())
 
 
 if __name__ == "__main__":
